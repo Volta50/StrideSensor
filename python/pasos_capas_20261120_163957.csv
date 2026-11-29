@@ -1,0 +1,2 @@
+n,etiqueta,capas,espesor_mm,paso_en_capa,t_inicio_s,duracion_s,muestras,B_base_mT,B_pico_mT,dB_mT,X_pico_mT,Y_pico_mT,Z_pico_mT,gain,res
+1,"m,0",0,0,1,245.465,8.621,2148,0.2633,0.2821,0.0188,-0.0976,-0.1352,-0.2275,0,1

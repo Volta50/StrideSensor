@@ -6,6 +6,7 @@ reutilizando el banco ESP32 + DRV8825 + NEMA17 + tornillo de 8 mm/vuelta
 
 - `firmware/MLX90393_Stepper/MLX90393_Stepper.ino`: motor + lectura del MLX90393 en un solo sketch.
 - `python/calibracion_mlx.py`: consola interactiva, barridos automáticos, CSV y ajuste.
+- `python/visor_mlx.py`: ventana en vivo que abre la consola (no se ejecuta sola).
 
 > No se ha probado en hardware. El firmware compila (esp32 core 3.3.12) y el script de Python
 > se probó contra un ESP32 simulado.
@@ -14,7 +15,7 @@ reutilizando el banco ESP32 + DRV8825 + NEMA17 + tornillo de 8 mm/vuelta
 
 | Elemento | ESP32 |
 |---|---|
-| DRV8825 STEP / DIR | GPIO33 / GPIO32 |
+| DRV8825 STEP / DIR | GPIO19 / GPIO18 |
 | DRV8825 EN | GND (o un GPIO en `PIN_EN` para poder apagar el motor al medir) |
 | MLX90393 VDD, CS | 3V3 |
 | MLX90393 SDA / SCL | GPIO21 / GPIO22 |
@@ -33,7 +34,7 @@ posición real redondeada. Con microstepping (`MICROSTEP` en el sketch y jumpers
 
 | Parámetro | Valor | Comando |
 |---|---|---|
-| Sensor | GAIN 0, RES 1, OSR 1, FILT 3 (XY ±49 mT, Z ±79 mT, ~5.7 ms/medida) | `set g r o f` |
+| Sensor | GAIN 0, RES 1, OSR 1, FILT 3 (XY ±49 mT, Z ±79 mT, ~5.7 ms/medida) | `set g r o f`, `gain`/`res`/`osr`/`filt <v>` o el visor |
 | Ráfaga | 100 muestras cada 10 ms | `n`, `dt` |
 | Asentamiento tras mover | 500 ms | `w` |
 | Holgura (backlash) | 0 mm (off) | `b` |
@@ -70,6 +71,26 @@ Para volver a ajustar sin hardware:
 python python/calibracion_mlx.py --fit python/datos/calib_XXXX.csv --modelo dipolo --plot
 ```
 
+## Visor en vivo
+
+Al arrancar la consola se abre una ventana (`--sin-visor` para no abrirla; `visor` la reabre).
+Solo un programa puede tener abierto COM5, así que la consola es la dueña del puerto y le pasa
+los datos a la ventana; mientras estás en el prompt un hilo de fondo sigue leyendo.
+
+- **Campo en vivo**: X, Y, Z y |B| de los últimos 15 s (lectura continua y muestras de cada
+  ráfaga). Cuando el campo pasa de la mitad del fondo de escala o de los 50 mT, aparecen esas
+  líneas para ver el margen.
+- **Campo vs posición**: la media de cada medida (● calibración, × fondo), la última marcada y la
+  posición actual del carro. Se actualiza en cada punto del `sweep` y con `undo`.
+- **Configuración**: sliders de gain/res/osr/filt con vista previa del rango y la resolución
+  (avisa si OSR/FILT no está permitido), **Aplicar** la envía al ESP32, **Máx. rango** pone
+  gain 0 / res 2. Si hay un barrido en marcha, el cambio se aplica al terminar.
+- **Lectura continua ON/OFF**: el ESP32 manda líneas D (~50 Hz) también mientras no haces nada.
+  Se pausa sola durante las ráfagas (el firmware no mide en continuo mientras mueve o muestrea).
+
+Desde la consola también: `set g r o f` o cambiar uno solo con `gain 2`, `res 0`, `osr 1`,
+`filt 3`; `cfg` muestra rango y resolución de la config actual.
+
 ## Modelos de ajuste
 
 El canal por defecto es **|B|** con el fondo restado vector a vector (`canal X|Y|Z` para un eje).
@@ -89,7 +110,7 @@ código C de `distancia_mm()` para pegar en el firmware.
 
 Se pueden enviar desde el monitor serie (921600 baudios) o con `raw` desde la consola:
 `m,<dx_mm>`, `g,<x_mm>`, `s`, `z[,mm]`, `p`, `i`, `n,<N>`, `dt,<ms>`, `w,<ms>`, `b,<mm>`,
-`lim,<min>,<max>|on|off`, `e,<0|1>`, `c`, `set,<g>,<r>,<o>,<f>`, `cfg`, `regs`, `h`.
+`lim,<min>,<max>|on|off`, `e,<0|1>`, `c[,0|1]`, `set,<g>,<r>,<o>,<f>`, `cfg`, `regs`, `h`.
 El protocolo completo de respuestas está en la cabecera del `.ino`.
 
 ## Pendiente / a validar en hardware

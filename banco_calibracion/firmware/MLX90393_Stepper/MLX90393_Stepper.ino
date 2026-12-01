@@ -10,7 +10,7 @@
   usuario con 'z' (p.ej. imán tocando la cara del sensor), no hay homing.
 
   Conexiones (ESP32 DevKit):
-      DRV8825 STEP -> GPIO33   DIR -> GPIO32   (EN -> GND, o a PIN_EN si se define)
+      DRV8825 STEP -> GPIO19   DIR -> GPIO18   (EN -> GND, o a PIN_EN si se define)
       DRV8825 RESET+SLEEP -> 5V, 100 µF en VMOT, GND común
       MLX90393 VDD,CS -> 3V3   GND -> GND   SDA -> GPIO21   SCL -> GPIO22
 
@@ -31,7 +31,7 @@
       lim,<min>,<max>  límites blandos en mm  |  lim,off  |  lim,on
       e,<0|1>          1 = desactivar el driver durante asentamiento+ráfaga
                        (necesita PIN_EN >= 0; el eje queda libre)
-      c                lectura continua on/off (líneas D)
+      c | c,<0|1>     lectura continua: alterna, o fija off/on (líneas D)
       set,<g>,<r>,<o>,<f>   ganancia, resolución, OSR, filtro digital del MLX90393
       cfg              reenvía la línea C
       regs             vuelca registros 0x00..0x02
@@ -55,8 +55,8 @@
 // ============================ Hardware ========================================
 #define PIN_SDA     21
 #define PIN_SCL     22
-#define PIN_STEP    33
-#define PIN_DIR     32
+#define PIN_STEP    19
+#define PIN_DIR     18
 #define PIN_EN      -1        // -1: EN cableado a GND. Poner un GPIO (no 34-39) para controlarlo.
 #define I2C_FREQ    400000
 #define SERIAL_BAUD 921600
@@ -67,7 +67,7 @@ const int      FULL_STEPS_PER_REV = 200;    // 1.8°
 const float    LEAD_MM_PER_REV    = 8.0f;   // tornillo 8 mm/vuelta
 const float    STEPS_PER_MM       = FULL_STEPS_PER_REV * MICROSTEP / LEAD_MM_PER_REV;  // 25 a paso completo
 const uint32_t STEP_HALF_PERIOD_US = 800 / MICROSTEP;   // ≈ 20 mm/s a cualquier microstepping
-#define DIR_POSITIVE HIGH                    // poner LOW si 'm,1' acerca el imán en vez de alejarlo
+#define DIR_POSITIVE LOW                    // poner LOW si 'm,1' acerca el imán en vez de alejarlo
 const float    MAX_MOVE_MM        = 30.0f;  // rechaza movimientos mayores
 const int      MAX_SAMPLES        = 400;
 
@@ -321,7 +321,7 @@ void printInfo() {
 
 void printHelp() {
   Serial.println("#m,<dx_mm>  g,<x_mm>  s  z[,mm]  p  i  n,<N>  dt,<ms>  w,<ms>  b,<mm>");
-  Serial.println("#lim,<min>,<max>|on|off  e,<0|1>  c  set,<g>,<r>,<o>,<f>  cfg  regs  h");
+  Serial.println("#lim,<min>,<max>|on|off  e,<0|1>  c[,0|1]  set,<g>,<r>,<o>,<f>  cfg  regs  h");
   Serial.println("#posicion positiva = el iman se aleja del sensor");
 }
 
@@ -399,7 +399,7 @@ void handleCommand(String line) {
 #endif
   }
   else if (k == "c") {
-    continuous = !continuous;
+    continuous = (nf == 2) ? (f[1].toInt() != 0) : !continuous;   // c,1 | c,0 | c (alterna)
     Serial.printf("#continuo %s\n", continuous ? "on" : "off");
   }
   else if (k == "set" && nf == 5) {

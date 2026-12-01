@@ -13,7 +13,7 @@ Este documento resume un banco de calibración que ya existe (hecho en otro proy
 | Motor | NEMA17 corto (42×42×33 mm, sin etiqueta), 1.8° → 200 pasos/vuelta |
 | Corriente | ajustada a 0.7 A → **Vref = 0.35 V** (DRV8825: Vref = I / 2) |
 | Transmisión | tornillo de 8 mm/vuelta → **250 pasos/cm a paso completo** |
-| Pines | STEP = GPIO33, DIR = GPIO32 |
+| Pines | STEP = GPIO19, DIR = GPIO18 |
 | Cableado DRV8825 | RESET y SLEEP unidos a 5 V, EN a GND, condensador 100 µF en VMOT, GND común |
 | Velocidad | medio periodo de STEP ≈ 800 µs funciona bien a paso completo |
 
@@ -72,7 +72,7 @@ Python + `pyserial` + `numpy`. Consola interactiva: reenvía `m,<dx>`, `s`, `z[,
 
 Puntos abiertos para resolver en el nuevo proyecto:
 
-1. **Lectura por I2C en vez de ADC.** Pines I2C por defecto del ESP32: **SDA = GPIO21, SCL = GPIO22**. Alimentar el MLX90393 a **3.3 V** (no 5 V). No chocan con STEP/DIR (33/32). Confirmar la dirección I2C del módulo (depende de los pines A0/A1).
+1. **Lectura por I2C en vez de ADC.** Pines I2C por defecto del ESP32: **SDA = GPIO21, SCL = GPIO22**. Alimentar el MLX90393 a **3.3 V** (no 5 V). No chocan con STEP/DIR (19/18). Confirmar la dirección I2C del módulo (depende de los pines A0/A1).
 2. **Librería**: por ejemplo Adafruit_MLX90393 u otra; elegir y fijar ganancia, resolución, filtro digital y oversampling (afectan ruido y tiempo de conversión).
 3. **Datos X/Y/Z en vez de mV.** Cambiar las líneas `S,<i>,<mV>` a algo como `S,<i>,<x>,<y>,<z>` (µT), y quizá también temperatura. Adaptar el parseo, los CSV (`mean_x`, `std_x`, …) y las estadísticas en Python.
 4. **Ritmo de muestreo**: 100 muestras cada 10 ms puede no ser alcanzable según la configuración del MLX90393; revisar N y el intervalo según el tiempo de conversión real.

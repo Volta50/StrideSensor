@@ -8,6 +8,7 @@ Rango de interés: ~1 a 10 mm. Posición positiva = el imán se aleja del sensor
 Uso:
     python calibracion_mlx.py                    # autodetecta el puerto
     python calibracion_mlx.py --port COM5
+    python calibracion_mlx.py --port COM5 --sin-visor   # sin ventana en vivo
     python calibracion_mlx.py --fit datos/calib_XXXX.csv [--canal B] [--modelo pot] [--grado 2] [--plot]
 
 Comandos de la consola (comas o espacios, da igual):
@@ -19,7 +20,9 @@ Comandos de la consola (comas o espacios, da igual):
     z [mm]              fija la posición actual como 0 (o como mm)
     p | i | cfg | regs  posición | parámetros | config del sensor | registros
     n <N> | dt <ms> | w <ms> | b <mm> | lim <min> <max>|on|off | e 0|1
-    set <g> <r> <o> <f> ganancia, resolución, OSR, filtro del MLX90393
+    set <g> <r> <o> <f> ganancia, resolución, OSR, filtro del MLX90393 (los cuatro)
+    gain <0-7> | res <0-3> | osr <0-3> | filt <0-7>
+                        cambia solo uno y deja los demás como están
     live [s]            lectura continua durante s segundos (def. 5) para alinear
   Barridos
     sweep <a> <b> <paso> [reps] [iv] [fondo]
@@ -33,6 +36,10 @@ Comandos de la consola (comas o espacios, da igual):
     canal B|X|Y|Z       canal usado en el ajuste (def. B = |B| corregido)
     fit [modelo] [grado]   modelos: pot (def.), dipolo, poly, tabla
     plot                gráfica del último ajuste (requiere matplotlib)
+  Visor (ventana en vivo, se abre al arrancar)
+    visor               abre el visor si se cerró. En la ventana: X/Y/Z/|B| en vivo,
+                        campo vs posición de cada medida, controles de gain/res/osr/filt
+                        con vista previa del rango y botón de lectura continua.
     raw <texto>         envía texto tal cual al ESP32
     h | q
 """
@@ -41,8 +48,11 @@ import argparse
 import csv
 import math
 import os
+import queue
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 import numpy as np
@@ -70,21 +80,48 @@ class BenchError(Exception):
 #                               Comunicación
 # =============================================================================
 class Bench:
-    def __init__(self, port, baud):
+    def __init__(self, port, baud, sink=None):
         self.ser = serial.Serial(port, baud, timeout=0.1)
         self.cfg = {}
         self.info = {}
+        self.sink = sink or (lambda *msg: None)   # reenvía datos al visor
+        self.lock = threading.Lock()              # dueño del puerto: consola o hilo de fondo
+        self.wanted = threading.Event()           # la consola pide el puerto
+        self.stream = False                       # lectura continua activa en el ESP32
+        self.stream_pref = False                  # lo que pidió el visor
+        self._buf = b""
         time.sleep(1.5)            # abrir el puerto reinicia el ESP32
         self.drain(1.5, show=True)
 
     def close(self):
         self.ser.close()
 
+    @contextmanager
+    def exclusive(self):
+        """La consola toma el puerto (el hilo de fondo lo suelta en ≤0.1 s)."""
+        self.wanted.set()
+        with self.lock:
+            self.wanted.clear()
+            yield
+
     def send(self, text):
         self.ser.write((text.strip() + "\n").encode())
 
     def readline(self):
-        return self.ser.readline().decode(errors="replace").strip()
+        """Devuelve una línea completa o '' tras ~0.1 s; las líneas a medias se guardan."""
+        deadline = time.time() + self.ser.timeout
+        while b"\n" not in self._buf:
+            chunk = self.ser.read(self.ser.in_waiting or 1)
+            if chunk:
+                self._buf += chunk
+            elif time.time() >= deadline:
+                return ""
+        line, self._buf = self._buf.split(b"\n", 1)
+        return line.decode(errors="replace").strip()
+
+    def set_stream(self, on):
+        self.send(f"c,{1 if on else 0}")
+        self.stream = bool(on)
 
     def drain(self, seconds=0.3, show=False):
         end = time.time() + seconds
@@ -95,8 +132,22 @@ class Bench:
 
     def _side(self, ln, show=True):
         """Procesa líneas que pueden llegar en cualquier momento."""
+        if ln.startswith("D,"):
+            try:
+                f = [float(v) for v in ln.split(",")[1:6]]
+                self.sink("D", time.time(), f[1] / 1000, f[2] / 1000, f[3] / 1000, f[4])
+            except (ValueError, IndexError):
+                pass
+            return
+        if ln.startswith("POS,"):
+            try:
+                self.sink("pos", float(ln.split(",")[1]))
+            except (ValueError, IndexError):
+                pass
+            return
         if ln.startswith("C,"):
             self._parse_cfg(ln)
+            self.sink("cfg", dict(self.cfg))
         elif ln.startswith("INFO,"):
             self._parse_info(ln)
         if show and (ln.startswith("#") or ln.startswith("C,") or ln.startswith("INFO,")):
@@ -138,7 +189,10 @@ class Bench:
             if kind == "ERR":
                 raise BenchError(ln[4:])
             if kind == "D":
+                self._side(ln)
                 continue
+            if kind == "POS":
+                self._side(ln)
             lines.append(ln)
             f = ln.split(",")
             try:
@@ -172,6 +226,7 @@ class Bench:
             raise BenchError("ráfaga incompleta")
         arr = np.array(samples, dtype=float).reshape(-1, 5)
         arr[:, 1:4] /= 1000.0                              # µT -> mT
+        self.sink("burst", pos, arr.tolist())
         return {"pos": pos, "samples": arr,
                 "errores": int(end[3]) if len(end) > 3 else 0,
                 "dur_ms": float(end[2])}
@@ -184,9 +239,10 @@ class Bench:
 #                               Sesión / datos
 # =============================================================================
 class Session:
-    def __init__(self, out_dir, rows=None, raw=None, path=None):
+    def __init__(self, out_dir, rows=None, raw=None, path=None, on_change=None):
         self.rows = rows or []
         self.raw = raw or []
+        self.on_change = on_change or (lambda *msg: None)
         if path:
             self.path = path
             self.raw_path = path.replace(".csv", "_crudo.csv")
@@ -232,6 +288,7 @@ class Session:
             self.raw.append([n, tipo, meas["pos"], i, int(smp[0]),
                              smp[1], smp[2], smp[3], b[i], smp[4]])
         self.save()
+        self.on_change("row", row)
         return row
 
     def undo(self):
@@ -240,6 +297,7 @@ class Session:
         row = self.rows.pop()
         self.raw = [r for r in self.raw if r[0] != row["n"]]
         self.save()
+        self.on_change("rows", list(self.rows))
         return row
 
     def save(self):
@@ -504,6 +562,7 @@ def do_sweep(bench, sess, args):
     print(f"  {len(plan)} puntos ({tipo}), ~{est / 60:.1f} min. Ctrl+C para interrumpir.")
     try:
         for k, (x, rep, sentido) in enumerate(plan, 1):
+            bench.sink("status", f"Barrido ({tipo}): punto {k}/{len(plan)} → {x:.3f} mm, rep {rep}, {sentido}")
             meas = bench.burst(f"g,{x:.4f}")
             row = sess.add(meas, tipo, x, rep, sentido, bench.cfg)
             print(f"  [{k}/{len(plan)}]", end="")
@@ -511,104 +570,295 @@ def do_sweep(bench, sess, args):
             sat_warning(row, bench.cfg)
     except KeyboardInterrupt:
         print("\n  Barrido interrumpido; esperando a que el ESP32 termine…")
+        bench.sink("status", "Barrido interrumpido")
         bench.drain(3.0)
+        return
+    bench.sink("status", f"Barrido terminado ({len(plan)} puntos)")
 
 
-def console(bench, sess, canal):
-    last_fit = None
-    print(f"\n  Guardando en {sess.path}\n  Escribe 'h' para ayuda.\n")
-    for cmd, until in (("cfg", ("C",)), ("i", ("INFO",))):
+CFG_KEYS = ("gain", "res", "osr", "filt")
+CFG_DEFAULTS = {"gain": 0, "res": 1, "osr": 1, "filt": 3}   # los del firmware
+
+
+def fmt_cfg(cfg):
+    if not cfg:
+        return "(sin configuración)"
+    try:
+        return (f"gain={int(cfg['gain'])} res={int(cfg['res'])} osr={int(cfg['osr'])} "
+                f"filt={int(cfg['filt'])} -> XY ±{cfg['range_xy_uT'] / 1000:.1f} mT "
+                f"({cfg['sens_xy']:.3f} µT/LSB), Z ±{cfg['range_z_uT'] / 1000:.1f} mT "
+                f"({cfg['sens_z']:.3f} µT/LSB), {cfg['tconv_us'] / 1000:.2f} ms/medida")
+    except KeyError:
+        return str(cfg)
+
+
+def apply_cfg(bench, g, r, o, f):
+    bench.simple(f"set,{g},{r},{o},{f}", ("C",))
+    return fmt_cfg(bench.cfg)
+
+
+# =============================================================================
+#                          Visor (proceso aparte)
+# =============================================================================
+def async_print(text):
+    """Imprime desde el hilo de fondo sin romper el prompt."""
+    print(f"\r  {text}\ncal> ", end="", flush=True)
+
+
+class Hub:
+    """Une la consola con el visor: reenvía datos y recoge sus peticiones."""
+
+    def __init__(self):
+        self.proc = None
+        self.q_to = self.q_from = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.is_alive()
+
+    def open(self, bench, sess):
+        if self.alive():
+            print("  el visor ya está abierto")
+            return
+        import multiprocessing as mp
+        import visor_mlx
+        ctx = mp.get_context("spawn")
+        self.q_to, self.q_from = ctx.Queue(), ctx.Queue()
+        self.proc = ctx.Process(target=visor_mlx.run, args=(self.q_to, self.q_from), daemon=True)
+        self.proc.start()
+        self.post("cfg", dict(bench.cfg))
+        self.post("rows", list(sess.rows))
+        if "pos_mm" in bench.info:
+            self.post("pos", bench.info["pos_mm"])
+        self.post("live", bench.stream)
+        print("  visor abierto")
+
+    def post(self, *msg):
+        if self.alive():
+            try:
+                self.q_to.put_nowait(msg)
+            except Exception:
+                pass
+
+    def commands(self):
+        out = []
+        if self.q_from is None:
+            return out
         try:
-            bench.simple(cmd, until)
+            while True:
+                out.append(self.q_from.get_nowait())
+        except (queue.Empty, EOFError, OSError):
+            pass
+        if not out and self.proc is not None and not self.proc.is_alive():
+            out.append(("closed",))
+        return out
+
+    def forget(self):
+        self.proc = None
+        self.q_to = self.q_from = None
+
+    def close(self):
+        if self.alive():
+            self.post("quit")
+            self.proc.join(2)
+            if self.proc.is_alive():
+                self.proc.terminate()
+        self.forget()
+
+
+def handle_visor_msg(bench, hub, msg):
+    kind = msg[0]
+    if kind == "set":
+        try:
+            txt = apply_cfg(bench, *msg[1:5])
+            async_print("[visor] " + txt)
+            hub.post("status", "Config aplicada")
         except BenchError as e:
-            print("  ", e)
-    while True:
-        try:
-            line = input("cal> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not line:
+            async_print(f"[visor] ERROR: {e}")
+            hub.post("status", f"ERROR: {e}")
+    elif kind == "live":
+        bench.stream_pref = bool(msg[1])
+        bench.set_stream(bench.stream_pref)
+        hub.post("live", bench.stream)
+    elif kind == "closed":
+        if len(msg) > 1:
+            async_print(f"[visor] {msg[1]}")
+        if bench.stream:
+            bench.set_stream(False)
+        bench.stream_pref = False
+        hub.forget()
+
+
+def idle_worker(bench, hub, stop):
+    """Mientras la consola espera en el prompt, lee el puerto (lectura continua) y
+    atiende al visor. Suelta el puerto en cuanto la consola lo pide."""
+    while not stop.is_set():
+        if bench.wanted.is_set() or not bench.lock.acquire(timeout=0.05):
+            time.sleep(0.01)
             continue
-        tok = line.replace(",", " ").split()
-        c, args = tok[0].lower(), tok[1:]
         try:
+            for msg in hub.commands():
+                handle_visor_msg(bench, hub, msg)
+            for _ in range(50):
+                if not (bench.stream or bench.ser.in_waiting or b"\n" in bench._buf):
+                    break
+                ln = bench.readline()
+                if not ln:
+                    break
+                bench._side(ln, show=False)
+                if ln.startswith("#") and not ln.startswith("#continuo"):
+                    async_print(ln)
+                if bench.wanted.is_set():
+                    break
+        except (serial.SerialException, OSError) as e:
+            async_print(f"ERROR de puerto serie: {e}")
+            stop.set()
+        finally:
+            bench.lock.release()
+        if not bench.stream:
+            time.sleep(0.05)
+
+
+BENCH_CMDS = {"m", "g", "s", "bg", "z", "p", "i", "cfg", "set", "gain", "res", "osr", "filt",
+              "n", "dt", "w", "b", "e", "lim", "regs", "live", "sweep", "raw"}
+
+
+def run_command(c, args, bench, sess, hub, st):
+    if c == "h":
+        print(__doc__.split("Comandos de la consola")[1])
+    elif c in ("m", "g", "s", "bg"):
+        if c in ("m", "g") and len(args) != 1:
+            raise BenchError(f"uso: {c} <mm>")
+        fw = "s" if c in ("s", "bg") else f"{c},{args[0]}"
+        meas = bench.burst(fw)
+        objetivo = float(args[0]) if c == "g" else None
+        row = sess.add(meas, "fondo" if c == "bg" else "cal", objetivo, 1,
+                       "manual", bench.cfg)
+        print_row(row)
+        sat_warning(row, bench.cfg)
+    elif c == "z":
+        print("  " + bench.simple("z" + ("," + args[0] if args else ""))[-1])
+    elif c == "p":
+        print("  " + bench.simple("p")[-1])
+    elif c == "i":
+        print("  " + bench.simple("i", ("INFO",))[-1])
+    elif c == "cfg":
+        bench.simple("cfg", ("C",))
+        print("  " + fmt_cfg(bench.cfg))
+    elif c == "set":
+        if len(args) != 4:
+            raise BenchError("uso: set <gain 0-7> <res 0-3> <osr 0-3> <filt 0-7>")
+        print("  " + apply_cfg(bench, *(int(a) for a in args)))
+    elif c in CFG_KEYS:
+        if len(args) != 1:
+            raise BenchError(f"uso: {c} <valor>")
+        cur = {k: int(bench.cfg.get(k, CFG_DEFAULTS[k])) for k in CFG_KEYS}
+        cur[c] = int(args[0])
+        print("  " + apply_cfg(bench, *(cur[k] for k in CFG_KEYS)))
+    elif c in ("n", "dt", "w", "b", "e", "lim"):
+        print("  " + bench.simple(c + "," + ",".join(args), ("INFO",))[-1])
+    elif c == "regs":
+        bench.send("regs")
+        bench.drain(0.5, show=True)
+    elif c == "live":
+        secs = float(args[0]) if args else 5.0
+        bench.set_stream(True)
+        end = time.time() + secs
+        try:
+            while time.time() < end:
+                ln = bench.readline()
+                if ln.startswith("D,"):
+                    bench._side(ln)
+                    f = [float(x) for x in ln.split(",")[1:6]]
+                    x, y, z = f[1] / 1000, f[2] / 1000, f[3] / 1000
+                    print(f"\r  X={x:8.3f} Y={y:8.3f} Z={z:8.3f} |B|={math.sqrt(x*x+y*y+z*z):8.3f} mT   ",
+                          end="", flush=True)
+        finally:
+            bench.set_stream(bench.stream_pref)      # deja la lectura continua como la tenía el visor
+            bench.drain(0.3)
+            print()
+    elif c == "sweep":
+        do_sweep(bench, sess, args)
+    elif c == "list":
+        print_list(sess.rows)
+    elif c == "undo":
+        r = sess.undo()
+        print("  borrada:" if r else "  nada que borrar")
+        if r:
+            print_row(r)
+    elif c == "canal":
+        if not args or args[0].upper() not in ("B", "X", "Y", "Z"):
+            raise BenchError("uso: canal B|X|Y|Z")
+        st["canal"] = args[0].upper()
+        print(f"  canal = {st['canal']}")
+    elif c == "fit":
+        modelo = args[0].lower() if args else "pot"
+        if modelo not in MODELS:
+            raise BenchError(f"modelos: {', '.join(MODELS)}")
+        grado = int(args[1]) if len(args) > 1 else (2 if modelo == "pot" else 3)
+        st["last_fit"] = run_fit(sess.rows, st["canal"], modelo, grado)
+    elif c == "plot":
+        if st["last_fit"] is None:
+            raise BenchError("primero 'fit'")
+        plot_fit(st["last_fit"])
+    elif c == "visor":
+        hub.open(bench, sess)
+    elif c == "raw":
+        bench.send(" ".join(args).replace(" ", ","))
+        bench.drain(1.0, show=True)
+    else:
+        raise BenchError(f"comando desconocido '{c}' (h = ayuda)")
+
+
+def console(bench, sess, canal, hub, open_visor=True):
+    st = {"canal": canal, "last_fit": None}
+    print(f"\n  Guardando en {sess.path}\n  Escribe 'h' para ayuda.\n")
+    with bench.exclusive():
+        for cmd, until in (("cfg", ("C",)), ("i", ("INFO",))):
+            try:
+                bench.simple(cmd, until)
+            except BenchError as e:
+                print("  ", e)
+        print("  " + fmt_cfg(bench.cfg))
+    if open_visor:
+        try:
+            hub.open(bench, sess)
+        except Exception as e:                       # sin matplotlib, sin entorno gráfico…
+            print(f"  no se pudo abrir el visor: {e}")
+    stop = threading.Event()
+    worker = threading.Thread(target=idle_worker, args=(bench, hub, stop), daemon=True)
+    worker.start()
+    try:
+        while True:
+            try:
+                line = input("cal> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            tok = line.replace(",", " ").split()
+            c, args = tok[0].lower(), tok[1:]
             if c in ("q", "quit", "exit"):
                 break
-            elif c == "h":
-                print(__doc__.split("Comandos de la consola")[1])
-            elif c in ("m", "g", "s", "bg"):
-                if c in ("m", "g") and len(args) != 1:
-                    raise BenchError(f"uso: {c} <mm>")
-                fw = "s" if c in ("s", "bg") else f"{c},{args[0]}"
-                meas = bench.burst(fw)
-                objetivo = float(args[0]) if c == "g" else None
-                row = sess.add(meas, "fondo" if c == "bg" else "cal", objetivo, 1,
-                               "manual", bench.cfg)
-                print_row(row)
-                sat_warning(row, bench.cfg)
-            elif c == "z":
-                print("  " + bench.simple("z" + ("," + args[0] if args else ""))[-1])
-            elif c == "p":
-                print("  " + bench.simple("p")[-1])
-            elif c == "i":
-                print("  " + bench.simple("i", ("INFO",))[-1])
-            elif c == "cfg":
-                print("  " + bench.simple("cfg", ("C",))[-1])
-            elif c == "set":
-                print("  " + bench.simple("set," + ",".join(args), ("C",))[-1])
-            elif c in ("n", "dt", "w", "b", "e", "lim"):
-                print("  " + bench.simple(c + "," + ",".join(args), ("INFO",))[-1])
-            elif c == "regs":
-                bench.send("regs")
-                bench.drain(0.5, show=True)
-            elif c == "live":
-                secs = float(args[0]) if args else 5.0
-                bench.send("c")
-                end = time.time() + secs
-                while time.time() < end:
-                    ln = bench.readline()
-                    if ln.startswith("D,"):
-                        f = [float(x) for x in ln.split(",")[1:6]]
-                        x, y, z = f[1] / 1000, f[2] / 1000, f[3] / 1000
-                        print(f"\r  X={x:8.3f} Y={y:8.3f} Z={z:8.3f} |B|={math.sqrt(x*x+y*y+z*z):8.3f} mT   ",
-                              end="", flush=True)
-                bench.send("c")
-                bench.drain(0.3)
-                print()
-            elif c == "sweep":
-                do_sweep(bench, sess, args)
-            elif c == "list":
-                print_list(sess.rows)
-            elif c == "undo":
-                r = sess.undo()
-                print("  borrada:" if r else "  nada que borrar")
-                if r:
-                    print_row(r)
-            elif c == "canal":
-                if not args or args[0].upper() not in ("B", "X", "Y", "Z"):
-                    raise BenchError("uso: canal B|X|Y|Z")
-                canal = args[0].upper()
-                print(f"  canal = {canal}")
-            elif c == "fit":
-                modelo = args[0].lower() if args else "pot"
-                if modelo not in MODELS:
-                    raise BenchError(f"modelos: {', '.join(MODELS)}")
-                grado = int(args[1]) if len(args) > 1 else (2 if modelo == "pot" else 3)
-                last_fit = run_fit(sess.rows, canal, modelo, grado)
-            elif c == "plot":
-                if last_fit is None:
-                    raise BenchError("primero 'fit'")
-                plot_fit(last_fit)
-            elif c == "raw":
-                bench.send(" ".join(args).replace(" ", ","))
-                bench.drain(1.0, show=True)
-            else:
-                raise BenchError(f"comando desconocido '{c}' (h = ayuda)")
-        except BenchError as e:
-            print(f"  ERROR: {e}")
-        except ValueError as e:
-            print(f"  ERROR de formato: {e}")
+            try:
+                if c in BENCH_CMDS:
+                    with bench.exclusive():
+                        run_command(c, args, bench, sess, hub, st)
+                else:
+                    run_command(c, args, bench, sess, hub, st)
+            except BenchError as e:
+                print(f"  ERROR: {e}")
+            except ValueError as e:
+                print(f"  ERROR de formato: {e}")
+            except KeyboardInterrupt:
+                print("\n  interrumpido")
+    finally:
+        stop.set()
+        worker.join(1)
+        if bench.stream:
+            with bench.exclusive():
+                bench.set_stream(False)
+        hub.close()
 
 
 def pick_port():
@@ -639,6 +889,7 @@ def main():
     ap.add_argument("--modelo", default="pot", choices=MODELS)
     ap.add_argument("--grado", type=int)
     ap.add_argument("--plot", action="store_true")
+    ap.add_argument("--sin-visor", action="store_true", help="no abrir la ventana en vivo")
     a = ap.parse_args()
 
     if a.fit:
@@ -653,9 +904,11 @@ def main():
         sys.exit("Falta pyserial: pip install pyserial")
     port = a.port or pick_port()
     print(f"Conectando a {port} @ {a.baud}")
-    bench = Bench(port, a.baud)
+    hub = Hub()
+    bench = Bench(port, a.baud, sink=hub.post)
     try:
-        console(bench, Session(a.out), a.canal.upper())
+        console(bench, Session(a.out, on_change=hub.post), a.canal.upper(), hub,
+                open_visor=not a.sin_visor)
     finally:
         bench.close()
 

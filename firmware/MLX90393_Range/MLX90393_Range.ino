@@ -33,7 +33,7 @@
 // ------------------------- Configuración de hardware -------------------------
 #define PIN_SDA     21
 #define PIN_SCL     22
-#define I2C_FREQ    400000
+#define I2C_FREQ    100000
 #define SERIAL_BAUD 921600
 
 // ------------------------- Comandos MLX90393 (Tabla 11) ----------------------
@@ -162,14 +162,20 @@ int32_t rawToSigned(uint16_t raw) {          // Tabla 21, TCMP_EN = 0
   }
 }
 
+// Diagnóstico del último fallo de measure(): etapa y status byte (-1 = NACK / bytes incompletos)
+const char *lastErrStage = "";
+int         lastErrStatus = 0;
+
 bool measure(float &x, float &y, float &z, float &tC, int32_t &rx, int32_t &ry, int32_t &rz) {
   int st = mlxCommand(CMD_SM | AXES_ZYXT);
-  if (st < 0 || (st & ST_ERROR)) return false;
+  if (st < 0 || (st & ST_ERROR)) { lastErrStage = "SM"; lastErrStatus = st; return false; }
   delayMicroseconds(tconvUs);
 
   uint8_t cmd = CMD_RM | AXES_ZYXT, buf[9];
   for (int attempt = 0; attempt < 3; attempt++) {
-    if (mlxTransfer(&cmd, 1, buf, 9) && !(buf[0] & ST_ERROR)) {
+    bool ok = mlxTransfer(&cmd, 1, buf, 9);
+    lastErrStage = "RM"; lastErrStatus = ok ? buf[0] : -1;
+    if (ok && !(buf[0] & ST_ERROR)) {
       uint16_t t  = ((uint16_t)buf[1] << 8) | buf[2];
       rx = rawToSigned(((uint16_t)buf[3] << 8) | buf[4]);
       ry = rawToSigned(((uint16_t)buf[5] << 8) | buf[6]);
@@ -295,7 +301,8 @@ void loop() {
     Serial.printf("D,%lu,%.1f,%.1f,%.1f,%.2f,%ld,%ld,%ld\n",
                   (unsigned long)ts, x, y, z, t, (long)rx, (long)ry, (long)rz);
   } else {
-    Serial.println("#ERR lectura");
+    if (lastErrStatus < 0) Serial.printf("#ERR lectura (%s: sin respuesta I2C)\n", lastErrStage);
+    else                   Serial.printf("#ERR lectura (%s: status=0x%02X)\n", lastErrStage, lastErrStatus);
     delay(10);
   }
 }

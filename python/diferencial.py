@@ -87,7 +87,7 @@ def check(d):
         cos = (m @ l) / (np.linalg.norm(m) * np.linalg.norm(l))
         if cos > MAX_COS:
             out.append(f"medial y lateral cambian B casi igual (cos = {cos:.2f}): no se pueden separar")
-    sg = d.get("signo_bx", 1)
+    sg = d.get("signo_bx", -1)
     if m[0] * sg < 0 and l[0] * sg > 0:
         out.append(f"ΔBx tiene el signo contrario a signo_bx = {sg:+d} en los dos imanes: "
                    "¿medial y lateral intercambiados, o el signo está mal?")

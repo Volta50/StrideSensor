@@ -222,6 +222,20 @@ function buildCards() {
       <div class="bz" id="bz${i}">–<small> mT</small></div>
       <span class="chip na" id="st${i}">sin datos</span>
     </div>`).join("");
+  for (const d of pie?.difSensors() ?? []) {
+    if (d.idx === undefined || d.idx >= nSens) continue;
+    const controls = document.createElement("details");
+    controls.innerHTML = '<summary>Calibrar mín. / máx.</summary><div class="wrap"></div><small role="status"></small>';
+    for (const button of document.querySelectorAll("#difBox [data-pose]")) {
+      const b = button.cloneNode(true);
+      b.onclick = async () => {
+        const ok = await capturePose(d, b.dataset.pose);
+        controls.querySelector("small").textContent = ok ? `${b.textContent}: guardado` : "Sin captura: consulta Mensajes";
+      };
+      controls.querySelector(".wrap").append(b);
+    }
+    $("#st" + d.idx).parentElement.append(controls);
+  }
 }
 function updateCards() {
   last.forEach((l, i) => {
@@ -336,17 +350,24 @@ $("#v3d").onclick = () => {
 $("#iso").onclick = () => pie.resetView();
 // calibración de los imanes diferenciales (talón / mediopié): en el simulador se fuerza la pose pedida
 const difs = pie.difSensors();
+async function capturePose(d, pose) {
+  const sim = source;
+  if (sim instanceof Simulator) {
+    if (sim.hold) { note("Espera a que termine la captura en curso"); return false; }
+    sim.hold = { id: d.id, pose };
+    await new Promise(r => setTimeout(r, 1700));
+    sim.hold = null;
+    if (source !== sim) return false;
+  }
+  if (!pie.capture(d.row, pose)) return false;
+  recComment(`calibración diferencial ${d.nombre}: ${pose}`);
+  return true;
+}
 if (difs.length) {
   $("#difBox").hidden = false;
   $("#difSel").innerHTML = difs.map(d => `<option value="${d.row}">${d.nombre} (${d.id})</option>`).join("");
-  document.querySelectorAll("#difBox [data-pose]").forEach(b => b.onclick = async () => {
-    const row = +$("#difSel").value, pose = b.dataset.pose;
-    if (source instanceof Simulator) {
-      source.hold = { id: difs.find(d => d.row === row).id, pose };
-      await new Promise(r => setTimeout(r, 1700)); pie.capture(row, pose); source.hold = null;
-    } else pie.capture(row, pose);
-    recComment(`calibración diferencial ${difs.find(d => d.row === row).nombre}: ${pose}`);
-  });
+  document.querySelectorAll("#difBox [data-pose]").forEach(b => b.onclick = () =>
+    capturePose(difs.find(d => d.row === +$("#difSel").value), b.dataset.pose));
   $("#difCopy").onclick = () => { const t = pie.calibText(); navigator.clipboard?.writeText(t); note("calibración copiada (pegar en pie_config.json):\n" + t); };
 }
 $("#shear").oninput = e => $("#shearVal").textContent = e.target.value + " mm/mT";

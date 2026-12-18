@@ -110,12 +110,13 @@ export async function initPie({ canvas, canvas3d, shearInput, status, note, scal
     note("tara (d sin carga): " + pts.map((p, k) => `${p.nombre}=` + (dif.isDif(p) ? "diferencial" : `${base[k].toFixed(2)} mm`)).join(", "));
   }
   // calibración diferencial: guarda la media de las últimas 150 muestras del sensor como la pose dada
-  const difSensors = () => pts.flatMap((p, row) => dif.isDif(p) ? [{ row, nombre: p.nombre, id: p.id }] : []);
+  const difSensors = () => pts.flatMap((p, row) => dif.isDif(p) ? [{ row, idx: p.idx, nombre: p.nombre, id: p.id }] : []);
   function capture(row, pose) {
     const p = pts[row], r = recent[p.idx];
     if (!r?.length) return note(`${p.nombre}: sin datos del sensor`);
     const b = mean(r);
     dif.capture(p, pose, [b.x, b.y, b.z]).forEach(note);
+    return true;
   }
   const calibText = () => dif.snippet(pts);
   // texto de flexión de un sensor detectado (índice de la línea D), o null si no es diferencial

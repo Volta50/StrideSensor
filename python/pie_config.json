@@ -1,5 +1,6 @@
 {
-  "_ayuda": "Coordenadas en mm sobre un pie DERECHO visto desde arriba: x = 0 borde medial (dedo gordo) -> ancho_mm borde lateral; y = 0 talon -> largo_mm punta. Para el pie izquierdo se espeja solo (--pie izq). 'sensor' = numero S1..S4 del visor (orden de deteccion). sigma_mm = radio de la mancha de cada sensor; umbral_mm = compresion minima por sensor; umbral_total_mm = compresion total minima para dibujar; escala_max_pct = % que corresponde al color maximo. Cada punto acepta su propia clave 'calibracion' (mismo formato) que reemplaza a la global.",
+  "_ayuda": "Coordenadas en mm sobre un pie DERECHO visto desde arriba: x = 0 borde medial (dedo gordo) -> ancho_mm borde lateral; y = 0 talon -> largo_mm punta. Para el pie izquierdo se espeja solo (--pie izq). 'id' = '<bus>:<addr hex>' del sensor tal como lo informa la ESP32 (linea S), asi el mapeo no depende del orden de deteccion. 'color' = color del sensor en todos los visores. sigma_mm = radio de la mancha de cada sensor; umbral_mm = compresion minima por sensor; umbral_total_mm = compresion total minima para dibujar; escala_max_pct = % que corresponde al color maximo. Cada punto acepta su propia clave 'calibracion' (mismo formato) que reemplaza a la global. 'eje_x'/'eje_y' = hacia donde apuntan los ejes X e Y del sensor en ejes del pie (+x medial->lateral, +y talon->punta); se usan para el cortante en la vista 3D. Solo uno de los dos se midio en cada sensor; el otro se dedujo suponiendo que la Z del sensor apunta hacia el iman (regla de la mano derecha).",
+  "_diferencial": "Talon y mediopie llevan DOS imanes a 12 mm sobre el sensor, separados separacion_mm de medial a lateral (para la pronacion). Cada uno sale en el mapa como dos puntos, medial (x - separacion/2) y lateral (x + separacion/2). b_reposo_mT / b_max_medial_mT / b_max_lateral_mT = [Bx, By, Bz] en mT y en ejes del sensor: sin carga, con solo el iman medial hundido al maximo y con solo el lateral. Se capturan con los botones de los visores (Reposo / Max. medial / Max. lateral) y se pegan aqui con 'Copiar calibracion'. signo_bx = +1 si hundir el medial sube Bx (-1 si lo baja), solo para avisar si una captura no cuadra. flexion_max_mm = cuanto se hunde el iman en la flexion maxima: convierte la fraccion de flexion en mm de compresion. Detalles en python/diferencial.py.",
   "pie": "der",
   "largo_mm": 260,
   "ancho_mm": 100,
@@ -9,15 +10,20 @@
   "escala_max_pct": 60,
   "calibracion": {
     "fuente": "banco_calibracion/python/datos/calib_20261130_222644.csv, rep 1 (ida+vuelta, 101 pts), canal Z, modelo pot grado 3: RMSE 70 um, max 171 um. Primer sensor, usada para todos.",
-    "modelo": "d_mm = polyval(coef, |Bz_mT|^(-1/3))",
+    "modelo": "d_mm = polyval(coef, |Bz_mT|^(-1/3)) + offset_mm",
+    "offset_mm": 2.0,
+    "_offset": "el banco se calibro con 2 mm de offset: la distancia real es la del polinomio + 2 mm",
     "coef": [-18.2286, 26.2869, 7.71931, -3.54372],
     "z_min_mT": 2.02,
     "z_max_mT": 52.35
   },
   "puntos": [
-    {"sensor": 1, "nombre": "Talon",          "x": 50, "y": 30},
-    {"sensor": 2, "nombre": "1er metatarso",  "x": 30, "y": 185},
-    {"sensor": 3, "nombre": "5to metatarso",  "x": 85, "y": 165},
-    {"sensor": 4, "nombre": "Hallux",         "x": 30, "y": 240}
+    {"id": "1:0C", "nombre": "Talon",         "color": "#ff5fa2", "x": 50, "y": 30,  "eje_x": "-x", "eje_y": "-y",
+     "diferencial": {"separacion_mm": 20, "signo_bx": -1, "flexion_max_mm": 3.0, "b_reposo_mT": [-0.562, -0.862, -11.479], "b_max_medial_mT": [-1.105, -0.761, -11.551], "b_max_lateral_mT": [0.065, -0.839, -11.629]}},
+    {"id": "1:0F", "nombre": "Mediopie",      "color": "#3ddc84", "x": 55, "y": 105, "eje_x": "+x", "eje_y": "+y",
+     "diferencial": {"separacion_mm": 20, "signo_bx": -1, "flexion_max_mm": 3.0, "b_reposo_mT": [-0.201, -0.586, 17.829], "b_max_medial_mT": [-2.213, -0.533, 20.875], "b_max_lateral_mT": [0.571, -0.666, 20.794]}},
+    {"id": "0:0D", "nombre": "Metatarso izq", "color": "#ff9f1c", "x": 30, "y": 185, "eje_x": "+y", "eje_y": "-x"},
+    {"id": "0:0E", "nombre": "Metatarso der", "color": "#22d3ee", "x": 85, "y": 165, "eje_x": "-y", "eje_y": "+x"},
+    {"id": "0:0C", "nombre": "Hallux",        "color": "#a970ff", "x": 30, "y": 240, "eje_x": "+y", "eje_y": "-x"}
   ]
 }

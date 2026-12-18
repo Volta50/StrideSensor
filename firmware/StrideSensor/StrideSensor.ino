@@ -1,5 +1,5 @@
 /*
-  StrideSensor.ino — ESP32 + 1 a 4 MLX90393 por I2C
+  StrideSensor.ino — ESP32 + 1 a 5 MLX90393 por I2C
   ---------------------------------------------------
   El firmware solo hace lo mínimo: configura los sensores, mide y envía los
   valores CRUDOS junto con los status bytes. Toda la conversión a mT, la
@@ -7,9 +7,11 @@
   (python/viewer.py). Así ninguna lectura se descarta en silencio.
 
   Conexiones (ESP32 DevKit). Todos los sensores: VDD y CS -> 3V3, GND -> GND.
-      Bus 0 (Wire) : SDA GPIO21, SCL GPIO22
-      Bus 1 (Wire1): SDA GPIO23, SCL GPIO4
-  Se buscan sensores en 0x0C-0x1B en ambos buses (máx. 4 en total). Dos
+      Bus 0 (Wire) : SDA GPIO21, SCL GPIO22   hallux 0x0C, metatarso izq 0x0D, metatarso der 0x0E
+      Bus 1 (Wire1): SDA GPIO23, SCL GPIO4    talón 0x0C, mediopié 0x0F
+      (mismo reparto que firmware/StrideSensorC3; posiciones y colores en python/pie_config.json,
+       por <bus>:<addr>)
+  Se buscan sensores en 0x0C-0x1B en ambos buses (máx. 5 en total). Dos
   sensores en el mismo bus necesitan direcciones distintas (A0/A1).
 
   Serial 921600 baud, líneas terminadas en '\n'.
@@ -25,13 +27,19 @@
     cfg     reenvía S y C
     scan    vuelve a buscar los sensores y los configura
     regs    vuelca los registros 0x00-0x02 de cada sensor
+    i2c <khz>   cambia el reloj I2C de ambos buses (100-400); 400 solo con pull-ups externos
+
+  Si un bus deja de responder RECOVERY_FAILS ciclos seguidos se libera (9 pulsos de SCL + STOP),
+  se reinicia el controlador y se reconfiguran sus sensores. Se informa con '#bus<n>: recuperado'.
 */
 
 #include <Wire.h>
 
 #define SERIAL_BAUD 921600
-#define I2C_FREQ    100000   // igual que el Range que funcionaba; 400 kHz puede fallar con cables largos
-#define MAX_SENS    4
+#define I2C_FREQ    100000   // por defecto; 400 kHz (comando 'i2c 400') necesita pull-ups externos de 2.2-4.7k
+#define I2C_TIMEOUT_MS 5     // un bus colgado no bloquea el loop más de esto
+#define RECOVERY_FAILS 3     // ciclos seguidos sin respuesta antes de liberar el bus (máx. 1 vez/s)
+#define MAX_SENS    5
 
 // Comandos (datasheet, tabla 11)
 #define CMD_SM 0x30
@@ -44,9 +52,36 @@
 #define ST_ERROR 0x10   // tabla 12
 #define HALLCONF 0x0C
 
+struct Bus { TwoWire *wire; uint8_t sda, scl; uint8_t fails; uint32_t lastRec; };
+Bus buses[2] = { {&Wire, 21, 22, 0, 0}, {&Wire1, 23, 4, 0, 0} };
+uint32_t i2cFreq = I2C_FREQ;
+
 struct Sensor { TwoWire *bus; uint8_t busId; uint8_t addr; };
 Sensor sens[MAX_SENS];
 int nSens = 0;
+
+void beginBus(Bus &b) {
+  b.wire->begin(b.sda, b.scl, i2cFreq);
+  b.wire->setTimeOut(I2C_TIMEOUT_MS);
+}
+
+// Libera un esclavo que se quedó a mitad de byte sujetando SDA: pulsos de SCL hasta que
+// suelte SDA (máx. 9) y luego un STOP manual. Después se reinicia el controlador.
+void recoverBus(Bus &b) {
+  b.wire->end();
+  pinMode(b.sda, INPUT_PULLUP);
+  pinMode(b.scl, OUTPUT_OPEN_DRAIN);
+  digitalWrite(b.scl, HIGH);
+  delayMicroseconds(5);
+  for (int i = 0; i < 9 && digitalRead(b.sda) == LOW; i++) {
+    digitalWrite(b.scl, LOW);  delayMicroseconds(5);
+    digitalWrite(b.scl, HIGH); delayMicroseconds(5);
+  }
+  pinMode(b.sda, OUTPUT_OPEN_DRAIN);                 // STOP: SDA sube con SCL alto
+  digitalWrite(b.sda, LOW);  delayMicroseconds(5);
+  digitalWrite(b.sda, HIGH); delayMicroseconds(5);
+  beginBus(b);
+}
 
 uint8_t gain = 0, res = 2, osr = 0, filt = 2;   // máximo rango, lo más rápido permitido
 uint32_t tconvUs = 0;
@@ -131,6 +166,24 @@ void configureAll() {
 }
 
 // ------------------------------- Detección -----------------------------------
+// Si nada responde en un bus: estado de SDA y SCL leídos con el pull-down y con el pull-up internos
+// (~45 kΩ). Un pull-up externo (el del breakout o uno de 2.2-10k) gana al pull-down interno.
+const char *lineState(uint8_t pin) {
+  pinMode(pin, INPUT_PULLDOWN); delayMicroseconds(200); int d = digitalRead(pin);
+  pinMode(pin, INPUT_PULLUP);   delayMicroseconds(200); int u = digitalRead(pin);
+  if (d && u)   return "ALTA con pull-up externo (cable conectado)";
+  if (!d && !u) return "en BAJO (corto a GND, o sensores sin VDD que la tiran a GND)";
+  if (u)        return "FLOTANDO (no llega ningun cable a este pin, o no hay pull-up)";
+  return "inestable";
+}
+void lineReport(uint8_t busId) {
+  Bus &b = buses[busId];
+  b.wire->end();
+  const char *sda = lineState(b.sda), *scl = lineState(b.scl);
+  Serial.printf("#bus%u: SDA GPIO%u %s; SCL GPIO%u %s\n", busId, b.sda, sda, b.scl, scl);
+  beginBus(b);
+}
+
 // Informa todo lo que responde en el bus (0x08-0x77) para poder diagnosticar el cableado,
 // y registra como sensor lo que esté en 0x0C-0x1B y acepte el comando EX.
 void scanBus(TwoWire &bus, uint8_t busId) {
@@ -155,7 +208,10 @@ void scanBus(TwoWire &bus, uint8_t busId) {
     bus.beginTransmission(a); bus.write(rt); bus.endTransmission();
     nSens++;
   }
-  if (acks == 0) Serial.printf("#bus%u: ningun dispositivo responde\n", busId);
+  if (acks == 0) {
+    Serial.printf("#bus%u: ningun dispositivo responde\n", busId);
+    lineReport(busId);
+  }
 }
 
 void printInfo() {
@@ -166,8 +222,8 @@ void printInfo() {
 
 void scan() {
   nSens = 0;
-  scanBus(Wire, 0);
-  scanBus(Wire1, 1);
+  scanBus(*buses[0].wire, 0);
+  scanBus(*buses[1].wire, 1);
   delay(5);                                         // tras RT
   if (nSens == 0) Serial.println("#ERR ningun MLX90393 encontrado (0x0C-0x1B en ambos buses)");
   configureAll();
@@ -189,6 +245,14 @@ void handle(String line) {
       configureAll();
     }
     printInfo();
+  }
+  else if (sscanf(line.c_str(), "i2c %d", &g) == 1) {
+    if (g < 10 || g > 400) Serial.println("#ERR uso: i2c <khz 10-400>");
+    else {
+      i2cFreq = (uint32_t)g * 1000;
+      for (auto &b : buses) b.wire->setClock(i2cFreq);
+      Serial.printf("#I2C a %d kHz\n", g);
+    }
   }
   else if (line == "cfg")  printInfo();
   else if (line == "scan") scan();
@@ -216,10 +280,10 @@ void pollSerial() {
 
 // ------------------------------- Main ----------------------------------------
 void setup() {
+  Serial.setTxBufferSize(1024);                     // una línea D no bloquea el loop
   Serial.begin(SERIAL_BAUD);
   delay(300);
-  Wire.begin(21, 22, I2C_FREQ);
-  Wire1.begin(23, 4, I2C_FREQ);
+  for (auto &b : buses) beginBus(b);
   Serial.println("#StrideSensor");
   scan();
 }
@@ -254,7 +318,7 @@ void loop() {
   }
 
   // Salida: D,t, y por sensor sm,rm,T,X,Y,Z (crudos, big-endian, orden T X Y Z del datasheet)
-  char line[200];
+  char line[240];
   int n = snprintf(line, sizeof(line), "D,%lu", (unsigned long)t);
   for (int i = 0; i < nSens; i++) {
     uint8_t *b = buf[i];
@@ -263,4 +327,20 @@ void loop() {
   }
   line[n++] = '\n';
   Serial.write((uint8_t *)line, n);
+
+  // Bus sin respuesta I2C (-1, no status de error) varios ciclos seguidos -> liberarlo.
+  bool dead[2] = {false, false};
+  for (int i = 0; i < nSens; i++)
+    if (sm[i] < 0 || rm[i] < 0) dead[sens[i].busId] = true;
+  for (uint8_t k = 0; k < 2; k++) {
+    Bus &b = buses[k];
+    b.fails = dead[k] ? b.fails + 1 : 0;
+    if (b.fails < RECOVERY_FAILS || millis() - b.lastRec < 1000) continue;   // máx. 1 por segundo
+    b.fails = 0;
+    b.lastRec = millis();
+    recoverBus(b);
+    for (int i = 0; i < nSens; i++)
+      if (sens[i].busId == k) configure(i);
+    Serial.printf("#bus%u: recuperado\n", k);
+  }
 }

@@ -2,3 +2,4 @@ pyserial>=3.5
 pyqtgraph>=0.13
 PyQt6>=6.5
 numpy>=1.24
+PyOpenGL>=3.1

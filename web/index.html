@@ -84,6 +84,41 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
 .help{color:var(--muted);font-size:12px;line-height:1.4}.row .btn{flex:1}
 #pieStatus,#fs,#wifiStats{font-size:13px;color:var(--muted)}#fs,#wifiStats{font-variant-numeric:tabular-nums}
 
+/* gestos */
+.gs{display:flex;flex-direction:column;gap:2px}.gs span{display:flex;gap:6px;align-items:baseline}.gs output{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--ink);font-size:12px}
+.gs input{width:100%;accent-color:var(--accent)}
+#gsBox.off .simonly{opacity:.35;pointer-events:none}
+.seg{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:99px;width:max-content}
+.seg button{border:0;background:transparent;color:var(--muted);font:inherit;padding:6px 14px;border-radius:99px;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--accent);color:#031512;font-weight:600}
+.wrap{display:flex;flex-wrap:wrap;gap:6px}.btn.sm{padding:4px 10px;font-size:13px}.wrap .btn{padding:7px 12px;font-size:13px}
+kbd{border:1px solid var(--line);border-radius:5px;padding:0 5px;font:12px ui-monospace,monospace}
+table.gl{width:100%;border-collapse:collapse;font-size:14px}table.gl td,table.gl th{padding:5px 4px;border-bottom:1px solid var(--line);text-align:left}
+table.gl th{color:var(--muted);font-weight:400;font-size:12px}table.gl input{width:100%}
+.gstate{padding:10px 14px;border-radius:12px;background:var(--panel);border:1px solid var(--line);font-weight:600;min-height:44px}
+.gstate.rec{border-color:var(--bad);color:#ff9fb0}.gstate.listen{border-color:var(--warn);color:var(--warn)}
+.gstate.done{border-color:var(--accent);color:var(--accent)}.gstate.bad{color:var(--bad)}
+.bar{position:relative;display:flex;gap:8px;align-items:center;font-size:13px;padding:3px 8px;border-radius:6px;overflow:hidden}
+.bar i{position:absolute;left:0;top:0;bottom:0;background:rgba(139,92,255,.25);z-index:-1}.bar.on i{background:rgba(25,240,192,.35)}
+.bar em{margin-left:auto;font-style:normal;font-variant-numeric:tabular-nums;color:var(--muted)}
+#gWin{width:100%;height:150px;display:block;background:#05080c;border-radius:10px}
+#gPlayer iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:12px}
+#gLive{border:1px solid var(--line);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:6px;transition:box-shadow .3s}
+#gLive .ph{position:relative;overflow:hidden;border-radius:8px;padding:8px 12px;font-weight:700;background:var(--panel)}
+#gLive .ph span{position:relative;z-index:1}#gProg{position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(255,77,109,.45)}
+#gLive[data-phase=idle] .ph{color:var(--accent)}#gLive[data-phase=capture]{border-color:var(--bad)}
+#gLive[data-phase=capture] .ph{color:#fff;animation:blink .6s infinite alternate}#gLive[data-phase=settle] .ph{color:var(--warn)}
+#gLive[data-phase=off] .ph{color:var(--muted)}
+@keyframes blink{to{background:rgba(255,77,109,.25)}}
+#gLive.ok{animation:okf .7s}#gLive.bad{animation:badf .7s}
+@keyframes okf{from{box-shadow:0 0 0 3px var(--accent),0 0 24px var(--accent)}}@keyframes badf{from{box-shadow:0 0 0 3px var(--bad)}}
+.meter{display:grid;grid-template-columns:110px 1fr 52px;gap:8px;align-items:center;font-size:13px}
+.meter div{position:relative;height:10px;background:#05080c;border-radius:5px;overflow:hidden}
+.meter i{position:absolute;left:0;top:0;bottom:0;opacity:.5;border-radius:5px}.meter.hit i{opacity:1;box-shadow:0 0 10px currentColor}
+.meter b{position:absolute;top:0;bottom:0;width:2px;background:#fff}
+.meter em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}.meter.hit em{color:var(--ink);font-weight:700}
+.stack{display:flex;flex-direction:column;gap:12px}
+
 /* aparición al bajar */
 .reveal{opacity:0;transform:translateY(60px) scale(.97);filter:blur(10px);
   transition:opacity .9s cubic-bezier(.2,.7,.2,1),transform .9s cubic-bezier(.2,.7,.2,1),filter .9s}
@@ -107,7 +142,7 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
 <body>
 <nav class="top" aria-label="Navegación">
   <b>StrideSensor</b>
-  <a href="#hero">Pie</a><a href="#sig">Señales</a><a href="#cfg">Ajustes</a>
+  <a href="#hero">Pie</a><a href="#sig">Señales</a><a href="#gest">Gestos</a><a href="#cfg">Ajustes</a>
   <span class="sep"></span>
   <button id="mSim" aria-pressed="true">Simulador</button><button id="mUsb" aria-pressed="false" title="ESP32 por cable USB (Chrome/Edge)">USB</button><button id="mWifi" aria-pressed="false" title="ESP32 por WiFi (WebSocket)">WiFi</button>
   <span class="dot" id="dot"></span><span id="statusText">Sin conexión</span><span id="rate"></span>
@@ -143,6 +178,45 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
     <figure><figcaption>Bz<small>mT · últimos 10 s</small></figcaption><canvas id="c2"></canvas></figure>
     <div id="fs" title="Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), no con la llegada al navegador. Hueco = intervalo &gt; 1.5 × la mediana.">Fs —</div>
     <div id="wifiStats" hidden title="Línea W del firmware WiFi, cada segundo. Mide = líneas D que produjo la ESP; llegan = las que recibió esta página; descartadas = las que la ESP no pudo enviar."></div>
+  </div>
+</section>
+
+<section class="block" id="gest">
+  <h2 class="big reveal">Gestos</h2>
+  <div class="grid2">
+    <div class="panel reveal stack" id="gsBox"><h3>Simulador de sensores</h3>
+      <small class="help">Solo con la fuente <b>Simulador</b>. En <b>Manual</b> cada deslizador fija el Bz de un sensor (reposo ≈ 2.0 mT). Mantén las teclas <kbd>1</kbd>–<kbd>5</kbd> para «pisar» ese sensor; puedes pulsar varias a la vez.</small>
+      <div class="seg simonly"><button id="gsPaso" aria-pressed="true">Pisada automática</button><button id="gsManual" aria-pressed="false">Manual</button></div>
+      <div class="stack simonly" id="gsSliders"></div>
+      <div class="form simonly">
+        <label>Bz al pisar con tecla <output id="gsPressV">4.5 mT</output><input type="range" id="gsPress" min="2.2" max="5" step="0.1" value="4.5"></label>
+        <label>Ruido <output id="gsNoiseV">0.03 mT</output><input type="range" id="gsNoise" min="0" max="0.3" step="0.01" value="0.03"></label>
+      </div>
+      <div class="row simonly"><button class="btn ghost" id="gsRest">Todo a reposo</button></div>
+      <h3 style="margin-top:6px">Gestos de ejemplo</h3>
+      <div class="wrap simonly" id="gsDemo"></div>
+      <label class="in simonly"><input type="checkbox" id="gsVary" checked> Variación aleatoria (fuerza y velocidad, como una persona)</label>
+    </div>
+    <div class="panel reveal stack"><h3>Red neuronal de gestos</h3>
+      <div class="row"><input id="gName" placeholder="Nombre del gesto (p. ej. tap punta x2)" aria-label="Nombre del gesto"><button class="btn" id="gRec">Grabar 20</button><button class="btn ghost" id="gStop">Parar</button></div>
+      <table class="gl"><thead><tr><th>Gesto</th><th>Muestras</th><th>Acción (URL)</th><th></th></tr></thead><tbody id="gList"></tbody></table>
+      <div class="row"><button class="btn" id="gTrain">Entrenar</button><button class="btn ghost" id="gDetect" aria-pressed="false">Pausar detección</button></div>
+      <label>Gesto de activación (inicia la lectura)<select id="gAct"></select></label>
+      <div class="form">
+        <label>Umbral de inicio <output id="gThrV"></output><input type="range" id="gThr" min="0.1" max="1.5" step="0.05"></label>
+        <label>Confianza mínima <output id="gConfV"></output><input type="range" id="gConf" min="0.5" max="0.99" step="0.01"></label>
+      </div>
+      <div id="gLive" data-phase="off"><div class="ph"><span id="gPhase"></span><i id="gProg"></i></div>
+        <div id="gMeters"></div><small class="help">ΔBz sobre el reposo · la raya blanca es el umbral de inicio</small></div>
+      <div class="gstate" id="gStatus" role="status" aria-live="polite"></div>
+      <div id="gPred"></div>
+      <canvas id="gWin" aria-label="Última ventana de gesto"></canvas>
+      <div id="gPlayer" hidden></div>
+      <div class="row"><label class="in"><input type="checkbox" id="gTab"> Abrir la acción en pestaña nueva</label></div>
+      <div class="row"><button class="btn ghost" id="gRebase" title="Toma la lectura actual como pie en reposo">Reposo = ahora</button><button class="btn ghost" id="gExport">Exportar</button>
+        <label class="btn ghost" style="flex:1;flex-direction:row;justify-content:center">Importar<input type="file" id="gImport" accept=".json" hidden></label></div>
+      <small class="help" id="gModel"></small>
+    </div>
   </div>
 </section>
 

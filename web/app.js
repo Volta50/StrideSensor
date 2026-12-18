@@ -3,6 +3,7 @@ import { parseLine, toMilliTesla, signed, SENS_XY, SENS_Z, LIMIT } from "./proto
 import { Simulator } from "./simulator.js";
 import { initPie } from "./pie.js";
 import { RateMeter } from "./rate.js";
+import { initGestos } from "./gestos-ui.js";
 
 const WINDOW = 10;                       // segundos visibles
 const $ = s => document.querySelector(s);
@@ -10,7 +11,7 @@ const css = getComputedStyle(document.documentElement);
 const color = n => css.getPropertyValue(n).trim();
 
 let cfg = { gain: 0, res: 2, osr: 0, filt: 2 };
-let pie = null;
+let pie = null, gestos = null;
 let ids = [], labels = [];               // por sensor detectado: "bus:addr" y { name, color } (de pie_config.json)
 let nSens = 0, t0 = null, tPrev = 0, tWrap = 0, frames = [], last = [], lastErr = [], source = null;
 const rate = new RateMeter();   // Fs real, con el reloj de la ESP
@@ -39,7 +40,7 @@ function onLine(raw) {
     ids = m.sensors.map(s => `${s.bus}:${s.addr}`);
     pie?.setSensors(ids); pie?.reset();
     labels = ids.map((_, i) => pie?.label(i) ?? { name: `S${i + 1}`, color: "#ccc" });
-    buildCards();
+    buildCards(); gestos?.reset();
     note(`${nSens} sensor(es): ` + ids.map((id, i) => `${labels[i].name}=bus${id.replace(":", " 0x")}`).join(", "));
   } else if (m.type === "config") {
     cfg = m; syncForm(); pie?.reset(); note(`config: gain=${m.gain} res=${m.res} osr=${m.osr} filt=${m.filt}`);
@@ -64,6 +65,7 @@ function onLine(raw) {
       return b;
     });
     frames.push({ t, v });
+    gestos?.feed(t, v.map(b => b?.z ?? null));
     while (frames.length && frames[0].t < t - WINDOW - 1) frames.shift();
   }
 }
@@ -250,7 +252,7 @@ addEventListener("scroll", onScroll, { passive: true }); onScroll();
 const io = new IntersectionObserver(es => es.forEach(e => e.isIntersecting && e.target.classList.add("in")), { threshold: 0.15 });
 document.querySelectorAll(".reveal").forEach(el => io.observe(el));
 $("#tare").onclick = async () => {
-  if (source instanceof Simulator) { source.rest = true; await new Promise(r => setTimeout(r, 1700)); pie.tare(); source.rest = false; }
+  if (source instanceof Simulator) { source.rest = true; await new Promise(r => setTimeout(r, 1700)); pie.tare(); gestos?.reset(); source.rest = false; }
   else pie.tare();
 };
 pie = await initPie({ canvas: $("#pie"), canvas3d: $("#pie3d"), shearInput: $("#shear"), status: $("#pieStatus"), note,
@@ -267,4 +269,5 @@ $("#iso").onclick = () => pie.resetView();
 $("#shear").oninput = e => $("#shearVal").textContent = e.target.value + " mm/mT";
 // Si la página la sirve la propia ESP (firmware *WiFi), conectarse a ella directamente.
 const onEsp = await fetch("esp", { cache: "no-store" }).then(r => r.ok).catch(() => false);
+gestos = initGestos({ getSource: () => source, getLabels: () => labels, note });
 syncForm(); buildCards(); setMode(onEsp ? "wifi" : "sim"); draw();

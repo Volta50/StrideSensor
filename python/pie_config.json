@@ -19,7 +19,7 @@
   },
   "puntos": [
     {"id": "1:0C", "nombre": "Talon",         "color": "#ff5fa2", "x": 50, "y": 30,  "eje_x": "-x", "eje_y": "-y",
-     "diferencial": {"separacion_mm": 20, "signo_bx": 1, "flexion_max_mm": 3.0, "b_reposo_mT": [0.314, 1.441, 19.721], "b_max_medial_mT": [1.885, 1.521, 21.756], "b_max_lateral_mT": [-1.944, 1.281, 21.843]}},
+     "diferencial": {"separacion_mm": 20, "signo_bx": -1, "flexion_max_mm": 3.0, "b_reposo_mT": [-0.562, -0.862, -11.479], "b_max_medial_mT": [-1.105, -0.761, -11.551], "b_max_lateral_mT": [0.065, -0.839, -11.629]}},
     {"id": "1:0F", "nombre": "Mediopie",      "color": "#3ddc84", "x": 55, "y": 105, "eje_x": "+x", "eje_y": "+y",
      "diferencial": {"separacion_mm": 20, "signo_bx": -1, "flexion_max_mm": 3.0, "b_reposo_mT": [-0.201, -0.586, 17.829], "b_max_medial_mT": [-2.213, -0.533, 20.875], "b_max_lateral_mT": [0.571, -0.666, 20.794]}},
     {"id": "0:0D", "nombre": "Metatarso izq", "color": "#ff9f1c", "x": 30, "y": 185, "eje_x": "+y", "eje_y": "-x"},

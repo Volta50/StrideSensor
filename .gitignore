@@ -4,3 +4,4 @@ __pycache__/
 venv/
 python/logs/
 .pio/
+python/analisis_resultados/

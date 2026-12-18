@@ -7,6 +7,7 @@
 - `python/viewer.py`: gráficas en tiempo real, cambio de configuración, estado por sensor y registro de mensajes del ESP32.
 - `python/viewer_pie.py`: mapa de calor de la carga en el pie (ver abajo).
 - `python/viewer_grid.py`: grilla 2x3 con el pie (mapa 2D o plantilla 3D) y una tarjeta por sensor con Bx/By/Bz y la distancia (ver abajo).
+- `python/analisis.py`: análisis offline de ruido y espectro (Welch) del MLX90393 a partir de los logs `python/logs/sesion_*.log` del visor; una gráfica PNG por segmento y `resumen.csv` en `python/analisis_resultados/`. Sin argumentos analiza el log más reciente; `--demo` lo valida con datos sintéticos. Dependencias extra: `pip install -r python/requirements-analisis.txt`.
 - `python/insole3d.py`: plantilla 3D en OpenGL que usa `viewer_grid.py` (`python python/insole3d.py` la muestra sola con una pisada simulada).
 - `web/`: el mismo visor (señales + carga en el pie en 2D o en la plantilla 3D) en el navegador, con simulador y conexión USB por Web Serial (ver `web/README.md`).
 - `banco_calibracion/`: banco de calibración con motor paso a paso (independiente, ver su README).

@@ -24,6 +24,7 @@ button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{ou
 .top a,.top button{border:0;background:transparent;color:var(--muted);font:inherit;padding:7px 14px;border-radius:99px;cursor:pointer;white-space:nowrap}
 .top a:hover{color:var(--ink)}
 .top button[aria-pressed=true]{background:var(--accent);color:#031512;font-weight:600}
+.top #rec[aria-pressed=true]{background:var(--bad);color:#fff}
 .sep{width:1px;height:20px;background:var(--line);margin:0 6px}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--bad);margin:0 4px 0 8px;flex:none}
 .dot.on{background:var(--ok);box-shadow:0 0 10px var(--ok)}
@@ -81,6 +82,7 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
 #pie3d:active{cursor:grabbing}
 .stage.v3d .foot{transform:none}.stage.v3d .mega{opacity:.1}.stage.v3d #pie{display:none}.stage.v3d #pie3d{display:block}
 .stage:not(.v3d) .only3d,.stage.v3d .only2d{display:none}
+#difBox summary{cursor:pointer;color:var(--muted);font-size:13px}#difBox .btn{padding:8px 6px;font-size:13px}
 .help{color:var(--muted);font-size:12px;line-height:1.4}.row .btn{flex:1}
 #pieStatus,#fs,#wifiStats{font-size:13px;color:var(--muted)}#fs,#wifiStats{font-variant-numeric:tabular-nums}
 
@@ -110,6 +112,7 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
   <a href="#hero">Pie</a><a href="#sig">Señales</a><a href="#cfg">Ajustes</a>
   <span class="sep"></span>
   <button id="mSim" aria-pressed="true">Simulador</button><button id="mUsb" aria-pressed="false" title="ESP32 por cable USB (Chrome/Edge)">USB</button><button id="mWifi" aria-pressed="false" title="ESP32 por WiFi (WebSocket)">WiFi</button>
+  <button id="rec" aria-pressed="false" title="Graba cada muestra (Bx, By, Bz en mT y estado de cada sensor) y descarga el .csv al detener">● Grabar CSV</button>
   <span class="dot" id="dot"></span><span id="statusText">Sin conexión</span><span id="rate"></span>
 </nav>
 
@@ -130,6 +133,16 @@ select,input:not([type=range]):not([type=checkbox]){font:inherit;padding:7px;bor
           <input type="range" id="shear" min="0" max="40" step="1" value="10" aria-label="Sensibilidad del cortante en mm por mT"></label>
         <small class="only3d help">Sin calibrar: mm dibujados por cada mT de cambio en Bx/By desde la tara. Arrastrar = girar · Ctrl+rueda o pellizcar = zoom</small>
         <span id="pieStatus"></span>
+        <details id="difBox" hidden><summary>Imanes diferenciales</summary>
+          <div class="form" style="grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:8px">
+            <select id="difSel" style="grid-column:1/-1" aria-label="Sensor diferencial"></select>
+            <button class="btn ghost" data-pose="reposo" title="Sin carga">Reposo</button>
+            <button class="btn ghost" data-pose="medial" title="Solo el imán medial hundido al máximo">Máx. M</button>
+            <button class="btn ghost" data-pose="lateral" title="Solo el imán lateral hundido al máximo">Máx. L</button>
+            <button class="btn ghost" id="difCopy" style="grid-column:1/-1">Copiar calibración</button>
+          </div>
+          <small class="help">Cada botón guarda la media de las últimas 150 muestras del sensor elegido. «Copiar calibración» copia la clave "diferencial" para pegarla en pie_config.json; avisos en <i>Mensajes</i>.</small>
+        </details>
       </div></div></aside>
     <div class="hint">Baja para explorar</div>
   </div>

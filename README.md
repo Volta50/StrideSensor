@@ -38,6 +38,17 @@ La C3 tiene un solo controlador I2C, así que los dos buses se manejan por softw
 - `arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc firmware/StrideSensorC3`
 - PlatformIO: `pio run -d firmware/StrideSensorC3 -t upload` (config en `firmware/StrideSensorC3/platformio.ini`).
 
+## Talón y mediopié: imanes diferenciales (pronación)
+En el talón (`1:0C`) y el mediopié (`1:0F`) hay **dos imanes** a 12 mm sobre el sensor, separados 20 mm de medial a lateral. Hundir uno solo cambia sobre todo Bx (uno lo sube y el otro lo baja); hundir los dos cambia Bz. En el mapa cada uno sale como dos puntos, **M** (medial) y **L** (lateral), y el reparto entre los dos da la pronación/supinación.
+
+- Configuración: clave `diferencial` del punto en `python/pie_config.json` (explicada en `_diferencial` y en `python/diferencial.py`).
+- **Calibración** (por sensor, con el firmware normal): capturar **Reposo** (sin carga), **Máx. medial** (solo el imán medial hundido al máximo) y **Máx. lateral**. Cada botón guarda la media de las últimas 150 muestras. Luego, **Copiar calibración** y pegar la clave `diferencial` en `pie_config.json`. Sin pegarla, la captura se pierde al cerrar el visor.
+  - `viewer_pie.py`: panel *Imanes diferenciales*. `viewer_grid.py`: botones en la tarjeta del sensor y *Copiar calib.* arriba. Web: *Carga del pie → Imanes diferenciales*.
+- Modelo: `B − B(tara) ≈ a·(B_máx_medial − B_reposo) + b·(B_máx_lateral − B_reposo)`, por mínimos cuadrados con los 3 ejes; `a`, `b` = fracción de la flexión máxima, × `flexion_max_mm` para sumarla con la compresión de los demás sensores. Sigue haciendo falta la **Tara**.
+- `signo_bx` (+1 = hundir el medial sube Bx): solo para avisar si una captura no cuadra (p. ej. medial y lateral intercambiados).
+- Limitación: el campo va como ≈ 1/r³, así que `a` y `b` son exactos en reposo y en flexión máxima pero **subestiman los valores intermedios** (con dipolos ideales, medio recorrido da ≈ 0.25–0.35). Sirve para comparar medial con lateral; no es una medida en mm.
+- Los diferenciales no dan cortante en la vista 3D (su Bx es la señal medial/lateral).
+
 ## Uso
 1. Cargar `firmware/StrideSensor/StrideSensor.ino` con Arduino IDE (placa ESP32).
 2. `pip install -r python/requirements.txt`
@@ -96,7 +107,56 @@ Firmwares `firmware/StrideSensorWiFi` (ESP32) y `firmware/StrideSensorC3WiFi` (C
 - **Mensajes del ESP32**: todo lo que envía el firmware, más los errores de lectura (máx. 1 línea/s por sensor, con los datos crudos). Botón **Copiar** para pegarlo al depurar.
 - Campo de comando para enviar comandos a mano.
 
+**"No aparece ningún sensor" al conectar.** Pasa por dos motivos, con el mismo síntoma (nada llega al PC):
+- El CP2102 se queda con otro baud si el puerto se abre justo al enchufar el USB: la ESP transmite bien, pero al PC llega basura (o nada) hasta reconfigurar el puerto.
+- La ESP no arranca al darle corriente y no hace nada hasta pulsar EN. Es típico de las DevKit con poco condensador en EN; el arreglo de hardware es poner 1–10 µF entre EN y GND.
+
+Los visores Python fuerzan el baud al abrir. Además, como el firmware siempre manda algo al menos cada 2 s, si tras abrir no llega ninguna línea válida en 2.5 s, los visores (Python y web por USB) se recuperan solos: primero reabren el puerto y, si sigue sin llegar nada válido, reinician la ESP por RTS → EN. Cada paso queda en *Mensajes* y en el log (`# sin datos…`, `# llegan datos: recuperado …`). Los visores Python también reabren el puerto si desaparece (cable, reinicio de la C3) y ya no eligen un `/dev/ttyS*`/`COM1` de la placa base cuando aún no hay adaptador USB: lo esperan hasta 5 s.
+
+**Un bus entero no aparece** (`#bus0: ningun dispositivo responde`). Los firmwares de la ESP32 normal (`StrideSensor`, `StrideSensorWiFi`) miden entonces el estado de las líneas: `#bus0: SDA GPIO21 …; SCL GPIO22 …`.
+- `ALTA con pull-up externo`: el cable llega al pin. Revisar VDD/GND de los sensores o sus direcciones.
+- `FLOTANDO`: no llega ningún cable a ese GPIO (pin equivocado o conexión suelta).
+- `en BAJO`: corto a GND, o sensores sin VDD (un MLX sin alimentación tira las líneas a GND).
+
+Se informa al arrancar y con el comando `scan`.
+
+**Scanner I2C** (`firmware/I2CScanner`, ESP32 y C3): firmware aparte solo para revisar el cableado. Cada segundo barre los dos buses y dice qué sensor falta; avisa al instante cuando una dirección APARECE o DESAPARECE (falso contacto); comprueba que cada MLX contesta de verdad (EX y lectura de un registro); y cada 10 barridos da un resumen (`7/10` = intermitente) con el estado de SDA/SCL de los buses incompletos.
+- Cargar: `pio run -d firmware/I2CScanner -e esp32dev -t upload` (o `-e c3supermini`).
+- Ver: `pio device monitor -d firmware/I2CScanner`, o *Mensajes* de `viewer.py` (todas sus líneas empiezan por `#`).
+- Comandos: `r` (reiniciar estadísticas), `l` (líneas ahora), `i2c <khz>`.
+- Después, volver a cargar el firmware de medida.
+- Limitación: dos sensores con la misma dirección (A0/A1 iguales) en un bus responden como uno solo. Ojo: los pines del bus 0 cambian de placa a placa: **GPIO21/22 en la ESP32**, GPIO4/3 en la C3.
+
 El sensor empieza a saturarse magnéticamente a ~50 mT (BSAT); por encima no confiar en la lectura aunque no marque `SAT`.
+
+## Grabación en CSV
+Botón **● Grabar CSV** en todos los visores. Pulsarlo de nuevo (**■ Detener**) cierra el archivo.
+- Python (`viewer.py`, `viewer_pie.py`, `viewer_grid.py`): escribe en `python/capturas/captura_<AAAAMMDD>_<HHMMSS>.csv`. Graba el hilo que lee el serial, así que no se pierden muestras aunque la interfaz vaya lenta.
+- Web: guarda en memoria y **descarga** `captura_<AAAAMMDD>_<HHMMSS>.csv` al detener (≈ 150 B por fila: unos 30 MB cada 10 min a 300 Hz). También se detiene y descarga si se cambia de fuente (Simulador / USB / WiFi).
+- Si llega una línea `S` nueva (cambian los sensores, p. ej. tras `scan` o un reinicio de la ESP), la grabación se detiene sola, porque cambiarían las columnas.
+
+Formato (UTF-8, separado por comas, punto decimal, una fila por línea `D`):
+```
+# StrideSensor — captura iniciada 2026-12-17 18:29:00
+# config gain=0 res=2 osr=0 filt=2
+# sensores hallux=0:0C metatarso_izq=0:0D metatarso_der=0:0E talon=1:0C mediopie=1:0F
+t_s,t_us,hallux_bx_mT,hallux_by_mT,hallux_bz_mT,hallux_estado,metatarso_izq_bx_mT,...,mediopie_estado
+0.000000,363547,0.0120,0.0090,2.0231,OK,-0.0090,-0.0030,1.9989,OK,...
+0.003333,366880,0.0090,0.0120,2.0376,OK,,,,ERR,...
+# t_s=1.087799 tara
+# t_s=4.200000 config gain=1 res=2 osr=0 filt=2
+```
+| Columna | Contenido |
+|---|---|
+| `t_s` | segundos desde la primera fila, con el reloj de la ESP (`t_us`, corregido cuando `micros()` da la vuelta). Fs real = 1 / diferencia de `t_s`. |
+| `t_us` | `t_us` de la línea `D` tal cual (µs de la ESP, 32 bits). |
+| `<sensor>_bx_mT`, `_by_mT`, `_bz_mT` | campo en mT, en ejes del sensor, convertido con la config vigente en esa fila. Vacíos si `estado` = `ERR`. |
+| `<sensor>_estado` | `OK`, `SAT` (algún eje ≥ 98 % del rango: no fiarse del valor) o `ERR` (el sensor rechazó la medida o no respondió). |
+
+- `<sensor>` = nombre del punto en `pie_config.json` en minúsculas, sin tildes y con `_` (o `s1`, `s2`… si no está en el config). Columnas en el orden de la línea `S`. La línea `# sensores` da el `bus:addr` de cada uno.
+- Líneas `#` intermedias = eventos en ese instante: `tara`, cambio de `config` (desde ahí los mT usan la nueva sensibilidad) y capturas de `calibración diferencial`.
+- Solo se graban las medidas. La carga, el % y la flexión medial/lateral se recalculan a partir de ellas con `pie_config.json`.
+- Leer con pandas: `pd.read_csv(ruta, comment="#")`.
 
 ## Protocolo serial (921600 baud)
 ESP32 → PC

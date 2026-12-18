@@ -1,7 +1,7 @@
 // app.js — une todo: fuente de datos (simulador, ESP32 por USB o por WiFi) -> protocolo -> pantalla.
 import { parseLine, toMilliTesla, signed, SENS_XY, SENS_Z, LIMIT } from "./protocol.js";
 import { Simulator } from "./simulator.js";
-import { initPie } from "./pie.js";
+import { initPie, sensorId } from "./pie.js";
 import { RateMeter } from "./rate.js";
 
 const WINDOW = 10;                       // segundos visibles
@@ -15,6 +15,40 @@ let ids = [], labels = [];               // por sensor detectado: "bus:addr" y {
 let nSens = 0, t0 = null, tPrev = 0, tWrap = 0, frames = [], last = [], lastErr = [], source = null;
 const rate = new RateMeter();   // Fs real, con el reloj de la ESP
 let wPrev = null, dRecv = 0;      // última línea W y líneas D recibidas desde entonces
+// grabación en CSV (mismo formato que python/registro.py; ver "Grabación en CSV" en el README principal)
+let rec = null;                   // { lines, rows, t0, start, name }
+
+// "Metatarso izq" -> "metatarso_izq" (sin tildes ni espacios), único en "used"
+function colName(name, used) {
+  let s = name.normalize("NFKD").replace(/[^\x00-\x7f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "s";
+  const base = s; for (let k = 2; used.has(s); k++) s = `${base}_${k}`;
+  used.add(s); return s;
+}
+const stamp = (d = new Date()) => d.getFullYear() + [d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, "0")).join("")
+  + "_" + [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, "0")).join("");
+function recStart() {
+  if (!nSens) return note("no se puede grabar: todavía no hay sensores (línea S)");
+  const used = new Set(), cols = ids.map((_, i) => colName(labels[i].name, used)), d = new Date();
+  rec = { rows: 0, t0: null, start: performance.now(), name: `captura_${stamp(d)}.csv`, lines: [
+    `# StrideSensor — captura iniciada ${d.toISOString().slice(0, 10)} ${d.toTimeString().slice(0, 8)}`,
+    `# config gain=${cfg.gain} res=${cfg.res} osr=${cfg.osr} filt=${cfg.filt}`,
+    "# sensores " + cols.map((c, i) => `${c}=${sensorId(ids[i])}`).join(" "),
+    "t_s,t_us," + cols.map(c => `${c}_bx_mT,${c}_by_mT,${c}_bz_mT,${c}_estado`).join(",")] };
+  note(`grabando (${rec.name}); se descarga al detener`); recButton();
+}
+function recStop(reason) {
+  if (!rec) return;
+  const r = rec; rec = null;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([r.lines.join("\n") + "\n"], { type: "text/csv" }));
+  a.download = r.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  note(`grabación detenida${reason ? " sola: " + reason : ""}: ${r.rows} filas en ${r.name}`); recButton();
+}
+function recComment(text) { if (rec) rec.lines.push(`# ${rec.t0 !== null ? `t_s=${rec.tLast.toFixed(6)} ` : ""}${text}`); }
+function recButton() {
+  $("#rec").setAttribute("aria-pressed", !!rec);
+  $("#rec").textContent = rec ? `■ Detener (${((performance.now() - rec.start) / 1000).toFixed(0)} s · ${rec.rows} filas)` : "● Grabar CSV";
+}
 
 // ---------- registro de mensajes
 function note(text) {
@@ -34,6 +68,7 @@ function onLine(raw) {
   if (m.type === "wifi") return onWifiStats(m);
 
   if (m.type === "sensors") {
+    recStop("cambiaron los sensores (línea S)");
     nSens = m.sensors.length; frames = []; t0 = null;
     last = Array(nSens).fill(null); lastErr = Array(nSens).fill(0);
     ids = m.sensors.map(s => `${s.bus}:${s.addr}`);
@@ -42,7 +77,7 @@ function onLine(raw) {
     buildCards();
     note(`${nSens} sensor(es): ` + ids.map((id, i) => `${labels[i].name}=bus${id.replace(":", " 0x")}`).join(", "));
   } else if (m.type === "config") {
-    cfg = m; syncForm(); pie?.reset(); note(`config: gain=${m.gain} res=${m.res} osr=${m.osr} filt=${m.filt}`);
+    cfg = m; recComment(`config gain=${m.gain} res=${m.res} osr=${m.osr} filt=${m.filt}`); syncForm(); pie?.reset(); note(`config: gain=${m.gain} res=${m.res} osr=${m.osr} filt=${m.filt}`);
   } else if (m.type === "data") {
     if (m.sensors.length !== nSens) return;
     if (t0 !== null && m.tUs < tPrev) tWrap += 2 ** 32;    // micros() de 32 bits da la vuelta cada ~71 min
@@ -51,9 +86,11 @@ function onLine(raw) {
     rate.add(tUs); dRecv++;
     if (t0 === null) t0 = tUs;
     const t = (tUs - t0) / 1e6;
+    const row = rec ? [] : null;
     const v = m.sensors.map((s, i) => {
       const err = s.sm < 0 || (s.sm & 0x10) ? "SM" : s.rm < 0 || (s.rm & 0x10) ? "RM" : null;
       if (err) {
+        row?.push(",,,ERR");
         last[i] = { state: "err" }; pie?.feed(i, null, "err");
         if (performance.now() - lastErr[i] > 1000) { lastErr[i] = performance.now(); note(`${labels[i].name} ERR ${err} (sm=${s.sm} rm=${s.rm})`); }
         return null;
@@ -61,8 +98,13 @@ function onLine(raw) {
       const b = toMilliTesla(s.raw, cfg);
       const sat = ["x", "y", "z"].some(k => Math.abs(signed(s.raw[k], cfg.res)) >= 0.98 * LIMIT[cfg.res]);
       last[i] = { ...b, state: sat ? "sat" : "ok" }; pie?.feed(i, b, sat ? "sat" : "ok");
+      row?.push(`${b.x.toFixed(4)},${b.y.toFixed(4)},${b.z.toFixed(4)},${sat ? "SAT" : "OK"}`);
       return b;
     });
+    if (rec) {
+      rec.t0 ??= tUs; rec.tLast = (tUs - rec.t0) / 1e6; rec.rows++;
+      rec.lines.push(`${rec.tLast.toFixed(6)},${m.tUs},${row.join(",")}`);
+    }
     frames.push({ t, v });
     while (frames.length && frames[0].t < t - WINDOW - 1) frames.shift();
   }
@@ -90,14 +132,30 @@ function serialSource() {
     note("este navegador no tiene Web Serial: usa Chrome o Edge y abre la página desde http://localhost");
     return null;
   }
-  let port = null, reader = null, alive = true;
-  const enc = new TextEncoder();
+  let port = null, reader = null, alive = true, got = false, reopen = false, watchdog = null;
+  const enc = new TextEncoder(), sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Si tras abrir no llega NINGUNA línea válida (el firmware siempre habla al menos cada 2 s; un CP2102
+  // recién enchufado puede entregar basura con el baud equivocado): 1) reabrir el
+  // puerto (CP2102 que se traba si se abre justo al enchufar), 2) reiniciar la ESP por RTS -> EN
+  // (ESP que no arrancó al darle corriente), 3) avisar. Igual que Reader en python/viewer.py.
+  async function recover(step) {
+    try {
+      if (step === 1) { note("ninguna línea válida tras abrir el puerto (nada o basura): reabriendo"); reopen = true; await reader?.cancel(); }
+      else if (step === 2) {
+        note("sigue sin datos: reiniciando la ESP por RTS -> EN (como pulsar EN)");
+        await port.setSignals({ dataTerminalReady: false, requestToSend: true }); await sleep(120);
+        await port.setSignals({ requestToSend: false }); setTimeout(() => send("cfg"), 1500);
+      } else note("ERR la ESP no responde ni tras reiniciarla: revisar cable USB, alimentación y firmware (o pulsar EN)");
+    } catch (e) { note("recuperación: " + e.message); }
+  }
   (async () => {
     try {
       port = await navigator.serial.requestPort();
       await port.open({ baudRate: 921600 });
       setStatus(true, "ESP32 (USB)");
       await send("cfg");
+      let step = 0;
+      watchdog = setInterval(() => { if (got || !alive || step >= 3) return clearInterval(watchdog); recover(++step); }, 3000);
       let buf = "";
       while (alive && port.readable) {
         reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
@@ -107,10 +165,15 @@ function serialSource() {
             if (done) break;
             buf += value;
             const lines = buf.split(/\r?\n/); buf = lines.pop();
+            // basta con bytes: un CP2102 recién enchufado puede entregar basura (baud equivocado)
+            if (!got && lines.some(l => /^([DSCW],|#)/.test(l))) {
+              got = true; if (step) note(step === 1 ? "llegan datos: recuperado al reabrir el puerto" : "llegan datos: recuperado tras reiniciar la ESP");
+            }
             lines.forEach(onLine);
           }
         } catch (e) { if (alive) note("lectura serial: " + e.message); }
         finally { reader.releaseLock(); }
+        if (reopen && alive) { reopen = false; await port.close(); await port.open({ baudRate: 921600 }); await send("cfg"); }
       }
     } catch (e) { note("puerto serie: " + e.message); }
     if (alive) setStatus(false, "Sin conexión");
@@ -122,7 +185,7 @@ function serialSource() {
   }
   return {
     send,
-    stop: async () => { alive = false; try { await reader?.cancel(); } catch {} try { await port?.close(); } catch {} },
+    stop: async () => { alive = false; clearInterval(watchdog); try { await reader?.cancel(); } catch {} try { await port?.close(); } catch {} },
   };
 }
 
@@ -138,6 +201,7 @@ function wsSource() {
 }
 
 function setMode(mode) {
+  recStop("cambió la fuente de datos");
   source?.stop();
   nSens = 0; ids = []; labels = []; frames = []; t0 = null; tWrap = 0; rate.reset(); wPrev = null; dRecv = 0; $("#wifiStats").hidden = true; buildCards(); pie?.reset();
   for (const [id, m] of [["#mSim", "sim"], ["#mUsb", "usb"], ["#mWifi", "wifi"]]) $(id).setAttribute("aria-pressed", mode === m);
@@ -165,7 +229,8 @@ function updateCards() {
     chip.textContent = { ok: "OK", sat: "Saturado", err: "Error de lectura" }[l.state];
     if (l.state !== "err") {
       const mag = Math.hypot(l.x, l.y, l.z);
-      $("#bz" + i).innerHTML = `${l.z.toFixed(2)}<small> mT · |B| ${mag.toFixed(2)}</small>`;
+      const fl = pie?.flexText(i);                          // sensores diferenciales: flexión medial / lateral
+      $("#bz" + i).innerHTML = `${l.z.toFixed(2)}<small> mT · ${fl ?? "|B| " + mag.toFixed(2)}</small>`;
     }
   });
 }
@@ -195,6 +260,8 @@ $("#cmd").addEventListener("keydown", e => {
   const c = e.target.value.trim(); if (c) { note("> " + c); source?.send(c); } e.target.value = "";
 });
 $("#copy").onclick = () => navigator.clipboard?.writeText($("#log").textContent);
+$("#rec").onclick = () => rec ? recStop() : recStart();
+setInterval(() => rec && recButton(), 1000);
 $("#mSim").onclick = () => setMode("sim");
 $("#mUsb").onclick = () => setMode("usb");
 $("#mWifi").onclick = () => setMode("wifi");
@@ -250,6 +317,7 @@ addEventListener("scroll", onScroll, { passive: true }); onScroll();
 const io = new IntersectionObserver(es => es.forEach(e => e.isIntersecting && e.target.classList.add("in")), { threshold: 0.15 });
 document.querySelectorAll(".reveal").forEach(el => io.observe(el));
 $("#tare").onclick = async () => {
+  recComment("tara");
   if (source instanceof Simulator) { source.rest = true; await new Promise(r => setTimeout(r, 1700)); pie.tare(); source.rest = false; }
   else pie.tare();
 };
@@ -264,6 +332,21 @@ $("#v3d").onclick = () => {
   stage.classList.toggle("v3d", on);
 };
 $("#iso").onclick = () => pie.resetView();
+// calibración de los imanes diferenciales (talón / mediopié): en el simulador se fuerza la pose pedida
+const difs = pie.difSensors();
+if (difs.length) {
+  $("#difBox").hidden = false;
+  $("#difSel").innerHTML = difs.map(d => `<option value="${d.row}">${d.nombre} (${d.id})</option>`).join("");
+  document.querySelectorAll("#difBox [data-pose]").forEach(b => b.onclick = async () => {
+    const row = +$("#difSel").value, pose = b.dataset.pose;
+    if (source instanceof Simulator) {
+      source.hold = { id: difs.find(d => d.row === row).id, pose };
+      await new Promise(r => setTimeout(r, 1700)); pie.capture(row, pose); source.hold = null;
+    } else pie.capture(row, pose);
+    recComment(`calibración diferencial ${difs.find(d => d.row === row).nombre}: ${pose}`);
+  });
+  $("#difCopy").onclick = () => { const t = pie.calibText(); navigator.clipboard?.writeText(t); note("calibración copiada (pegar en pie_config.json):\n" + t); };
+}
 $("#shear").oninput = e => $("#shearVal").textContent = e.target.value + " mm/mT";
 // Si la página la sirve la propia ESP (firmware *WiFi), conectarse a ella directamente.
 const onEsp = await fetch("esp", { cache: "no-store" }).then(r => r.ok).catch(() => false);

@@ -16,6 +16,12 @@ viewer_grid.py — Visor en grilla 2x3: el pie con el mapa de carga + una tarjet
     la capa superior se desplaza con ΔBx/ΔBy (cortante). Sin calibración de cortante: el slider
     "Sensibilidad" fija cuántos mm de dibujo corresponden a 1 mT. La orientación de cada sensor
     respecto al pie está en pie_config.json ("eje_x", "eje_y").
+  - "Grabar CSV" (barra superior): guarda cada muestra en capturas/ (formato en el README principal).
+  - Sensores con "diferencial" (talón y mediopié, dos imanes por sensor; ver diferencial.py): en el
+    mapa salen como dos puntos (medial y lateral) y su tarjeta muestra la flexión de cada imán en vez
+    de la distancia. Botones Reposo / Máx. M / Máx. L de la tarjeta = capturar su calibración;
+    "Copiar calib." (barra superior) la copia para pegarla en pie_config.json. No dan cortante (su Bx
+    es la señal diferencial).
 
 Uso:
     python viewer_grid.py                    # autodetecta el puerto, pie del config
@@ -36,6 +42,8 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from viewer import LIMIT, SENS_XY, SENS_Z, RateMeter, Reader, find_port, sensor_id, signed, status_text
 from viewer_pie import FOOT_OUTLINE, GRID_MM, distance_mm, inside_polygon
+import diferencial as dif
+from registro import RecordButton
 
 try:
     from insole3d import Insole3D
@@ -134,6 +142,53 @@ class DistanceBar(QtWidgets.QWidget):
         p.setFont(f)
         txt = f"comp {max(self.base - self.d, 0):.2f} mm" if has_d and has_base else "mm"
         p.drawText(QtCore.QRectF(0, bot + 6, self.width(), 16), QtCore.Qt.AlignmentFlag.AlignCenter, txt)
+        p.end()
+
+
+class FlexBars(QtWidgets.QWidget):
+    """Dos barras verticales (imán medial y lateral de un sensor diferencial): fracción de la
+    flexión máxima calibrada, 0 = reposo, 1 = máxima (línea discontinua)."""
+
+    def __init__(self, color):
+        super().__init__()
+        self.color = QtGui.QColor(color)
+        self.a = (math.nan, math.nan)
+        self.text = "sin calibrar"
+        self.setFixedWidth(92)
+        self.setMinimumHeight(120)
+
+    def set_values(self, a, text):
+        self.a, self.text = a, text
+        self.update()
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        top, bot, w = 34, self.height() - 26, 22
+        y = lambda v: bot - (bot - top) * min(max(v, 0), 1.2) / 1.2      # noqa: E731
+        f = p.font()
+        for k, (name, x) in enumerate((("M", 16), ("L", 54))):
+            p.setPen(QtCore.Qt.PenStyle.NoPen)
+            p.setBrush(QtGui.QColor("#1f2630"))
+            p.drawRoundedRect(QtCore.QRectF(x, top, w, bot - top), 6, 6)
+            v = self.a[k]
+            if not math.isnan(v):
+                p.setBrush(self.color)
+                p.drawRoundedRect(QtCore.QRectF(x, y(v), w, bot - y(v)), 6, 6)
+            p.setPen(QtGui.QPen(QtGui.QColor("#e6edf3"), 1.2, QtCore.Qt.PenStyle.DashLine))
+            p.drawLine(QtCore.QPointF(x - 3, y(1)), QtCore.QPointF(x + w + 3, y(1)))
+            p.setPen(QtGui.QColor("#e6edf3"))
+            f.setPointSize(10)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(QtCore.QRectF(x - 8, 0, w + 16, 16), QtCore.Qt.AlignmentFlag.AlignCenter, name)
+            f.setPointSize(8)
+            f.setBold(False)
+            p.setFont(f)
+            p.drawText(QtCore.QRectF(x - 10, 16, w + 20, 16), QtCore.Qt.AlignmentFlag.AlignCenter,
+                       "—" if math.isnan(v) else f"{100 * v:.0f}%")
+        p.setPen(QtGui.QColor("#9aa4ae"))
+        p.drawText(QtCore.QRectF(0, bot + 6, self.width(), 16), QtCore.Qt.AlignmentFlag.AlignCenter, self.text)
         p.end()
 
 
@@ -251,7 +306,9 @@ class GridViewer(QtWidgets.QMainWindow):
                             cal=p.get("calibracion", cfg["calibracion"]),
                             ex=np.array(FOOT_AXES[p.get("eje_x", "+x")], float),
                             ey=np.array(FOOT_AXES[p.get("eje_y", "+y")], float)) for p in cfg["puntos"]][:5]
-        self.pos = np.array([[p["x"], p["y"]] for p in self.points], dtype=float)
+        # puntos del mapa: uno por sensor, o dos (medial, lateral) si el sensor es diferencial
+        self.mpts = [dict(q, x=fx(q["x"])) for q in dif.map_points(cfg["puntos"][:5])]
+        self.pos = np.array([[q["x"], q["y"]] for q in self.mpts], dtype=float)
 
         # estado
         self.cfg_sensor = (0, 2, 0, 2)
@@ -278,6 +335,10 @@ class GridViewer(QtWidgets.QMainWindow):
         top.addSpacing(16)
         self.lbl_status = QtWidgets.QLabel("Esperando sensores…")
         self.lbl_status.setObjectName("muted")
+        # Ignored: un mensaje largo no puede ensanchar la barra ni redimensionar la grilla
+        self.lbl_status.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                      QtWidgets.QSizePolicy.Policy.Preferred)
+        self.lbl_status.setMinimumWidth(80)
         top.addWidget(self.lbl_status, 1)
         self.lbl_rate = QtWidgets.QLabel("Fs —")
         self.lbl_rate.setObjectName("muted")
@@ -299,7 +360,14 @@ class GridViewer(QtWidgets.QMainWindow):
         b_auto.clicked.connect(lambda: [fp.set_auto() for fp in self.field_plots])
         top.addWidget(b_auto)
         self.btn_log = QtWidgets.QPushButton("Mensajes", checkable=True)
+        self.btn_log.setToolTip("Abre el registro de mensajes en una ventana aparte")
         top.addWidget(self.btn_log)
+        if any(dif.is_dif(p) for p in self.points):
+            b_cal = QtWidgets.QPushButton("Copiar calib.")
+            b_cal.setToolTip("Copia la calibración de los sensores diferenciales para pegarla en pie_config.json")
+            b_cal.clicked.connect(self.copy_calibration)
+            top.addWidget(b_cal)
+        top.addWidget(RecordButton(self.reader, self.note, {p["id"]: p["nombre"] for p in self.points}))
         b_tare = QtWidgets.QPushButton("Tara (sin carga)")
         b_tare.setObjectName("primary")
         b_tare.clicked.connect(self.tare)
@@ -322,12 +390,17 @@ class GridViewer(QtWidgets.QMainWindow):
             grid.setColumnStretch(c, 1)
         root.addLayout(grid, 1)
 
+        # registro de mensajes: ventana aparte opcional, nunca dentro del HUD
+        self.log_win = QtWidgets.QWidget(self, QtCore.Qt.WindowType.Tool)
+        self.log_win.setWindowTitle("Mensajes")
+        self.log_win.resize(720, 320)
+        lw = QtWidgets.QVBoxLayout(self.log_win)
+        lw.setContentsMargins(6, 6, 6, 6)
         self.log = QtWidgets.QPlainTextEdit(readOnly=True)
         self.log.setMaximumBlockCount(5000)
-        self.log.setMaximumHeight(160)
-        self.log.setVisible(False)
-        self.btn_log.toggled.connect(self.log.setVisible)
-        root.addWidget(self.log)
+        lw.addWidget(self.log)
+        self.log_win.closeEvent = lambda e: (self.btn_log.setChecked(False), e.accept())
+        self.btn_log.toggled.connect(self.toggle_log)
         self.setCentralWidget(central)
 
         self.note(f"guardando todo el serial en {self.reader.log_path}")
@@ -335,7 +408,14 @@ class GridViewer(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(timeout=self.tick)
         self.timer.start(33)
         QtCore.QTimer.singleShot(500, lambda: self.reader.send("cfg"))
-        self.draw_foot(np.zeros(len(self.points)), None)
+        self.draw_foot(np.zeros(len(self.mpts)), None)
+        for p in self.points:
+            if dif.is_dif(p):
+                d = p["diferencial"]
+                self.note(f"{p['nombre']}: diferencial " + ("calibrado" if dif.calibrated(d)
+                          else "SIN CALIBRAR (botones Reposo / Máx. M / Máx. L de su tarjeta)"))
+                for w in dif.check(d):
+                    self.note(f"AVISO {p['nombre']}: {w}")
 
     # ---------- construcción
     def build_foot(self, cfg, fx, side):
@@ -369,9 +449,9 @@ class GridViewer(QtWidgets.QMainWindow):
         ox, oy = zip(*(outline + outline[:1]))
         plot.plot(ox, oy, pen=pg.mkPen("#ccc", width=2))
         plot.addItem(pg.ScatterPlotItem(pos=self.pos, size=11, brush=None,
-                                        pen=[pg.mkPen(p["color"], width=3) for p in self.points]))
+                                        pen=[pg.mkPen(p["color"], width=3) for p in self.mpts]))
         self.foot_labels = []
-        for p in self.points:
+        for p in self.mpts:
             t = pg.TextItem(anchor=(0.5, 1.5), color=p["color"])
             t.setPos(p["x"], p["y"])
             plot.addItem(t)
@@ -388,7 +468,7 @@ class GridViewer(QtWidgets.QMainWindow):
         if Insole3D is None:
             self.btn_3d.setEnabled(False)
             self.btn_3d.setToolTip(f"Vista 3D no disponible: {GL_ERROR} (pip install PyOpenGL)")
-        self.cfg_3d = dict(cfg, puntos=cfg["puntos"][:5])
+        self.cfg_3d = dict(cfg, puntos=dif.map_points(cfg["puntos"][:5]))
         lay.itemAt(0).layout().addWidget(self.btn_3d)
         lay.addWidget(self.foot_stack, 1)
         # controles 3D, debajo del mapa
@@ -437,10 +517,23 @@ class GridViewer(QtWidgets.QMainWindow):
             fps.append(fp)
         self.field_plots.extend(fps)
         row.addWidget(glw, 1)
-        d_max = distance_mm(p["cal"]["z_min_mT"], p["cal"])[0]
-        bar = DistanceBar(p["color"], max(d_max, 1.0))
+        if dif.is_dif(p):
+            bar = FlexBars(p["color"])
+        else:
+            d_max = distance_mm(p["cal"]["z_min_mT"], p["cal"])[0]
+            bar = DistanceBar(p["color"], max(d_max, 1.0))
         row.addWidget(bar)
         lay.addLayout(row, 1)
+        if dif.is_dif(p):                          # captura de la calibración diferencial
+            cal = QtWidgets.QHBoxLayout()
+            tips = {"reposo": "Sin carga", "medial": "Solo el imán medial hundido al máximo",
+                    "lateral": "Solo el imán lateral hundido al máximo"}
+            for pose, txt in (("reposo", "Reposo"), ("medial", "Máx. M"), ("lateral", "Máx. L")):
+                b = QtWidgets.QPushButton(txt)
+                b.setToolTip(tips[pose] + ": guarda la media de las últimas 150 muestras")
+                b.clicked.connect(lambda _, pt=p, ps=pose: self.capture(pt, ps))
+                cal.addWidget(b)
+            lay.addLayout(cal)
         vals = QtWidgets.QLabel("—")
         vals.setStyleSheet("background:transparent")
         lay.addWidget(vals)
@@ -476,9 +569,19 @@ class GridViewer(QtWidgets.QMainWindow):
         for fp in self.field_plots:
             fp.plot.setMouseEnabled(x=paused, y=True)
 
+    def toggle_log(self, on):
+        self.log_win.setVisible(on)
+        if on:
+            self.btn_log.setText("Mensajes")
+            self.log_win.raise_()
+
     def note(self, text):
         self.log.appendPlainText(f"{time.strftime('%H:%M:%S')}  {text}")
-        self.lbl_status.setText(text)
+        first = text.split("\n")[0]
+        self.lbl_status.setText(first)
+        self.lbl_status.setToolTip(text)
+        if "AVISO" in text and not self.btn_log.isChecked():
+            self.btn_log.setText("Mensajes (!)")
 
     def tare(self):
         if not self.recent or not any(self.recent):
@@ -489,11 +592,31 @@ class GridViewer(QtWidgets.QMainWindow):
             i = p["idx"]
             r = np.array(self.recent[i]) if i is not None and self.recent[i] else None
             self.b0.append(r.mean(0) if r is not None else np.full(3, math.nan))
-            self.base.append(distance_mm(self.b0[-1][2], p["cal"])[0] if r is not None else math.nan)
+            self.base.append(distance_mm(self.b0[-1][2], p["cal"])[0] if r is not None and not dif.is_dif(p)
+                             else math.nan)
         self.trail.clear()
+        self.reader.recording.comment("tara")
         self.note("tara (d sin carga): " + ", ".join(
-            f"{p['nombre']}=" + ("—" if math.isnan(b) else f"{b:.2f} mm")
+            f"{p['nombre']}=" + ("diferencial" if dif.is_dif(p) else "—" if math.isnan(b) else f"{b:.2f} mm")
             for p, b in zip(self.points, self.base)))
+
+    def capture(self, p, pose):
+        i = p["idx"]
+        if i is None or i >= len(self.recent) or not self.recent[i]:
+            self.note(f"{p['nombre']}: sin datos del sensor")
+            return
+        txt = dif.capture(p, pose, np.array(self.recent[i]).mean(0))
+        self.reader.recording.comment("calibración diferencial " + txt.split("\n")[0])
+        for line in txt.split("\n"):
+            self.note(line.strip())
+
+    def copy_calibration(self):
+        txt = dif.snippet(self.points)
+        QtWidgets.QApplication.clipboard().setText(txt)
+        self.btn_log.setChecked(True)
+        self.note("calibración copiada al portapapeles (pegar en pie_config.json):")
+        for line in txt.split("\n"):
+            self.log.appendPlainText("    " + line)
 
     # ---------- protocolo
     def on_line(self, line):
@@ -603,26 +726,41 @@ class GridViewer(QtWidgets.QMainWindow):
         self.last_b = [np.mean(a, axis=0) if a else b for a, b in zip(self.acc, self.last_b)]
         bz = [b[2] for b in self.last_b]
         self.acc = [[] for _ in range(self.n_sens)]
-        dist, in_range, loads = [], [], []
+        dist, in_range, loads = [], [], []       # loads: por sensor, [c] o [c_medial, c_lateral] [mm]
+        flex = []                                 # por sensor: (a_medial, a_lateral) o None
         for row, p in enumerate(self.points):
             i = p["idx"]
+            nout = 2 if dif.is_dif(p) else 1
+            flex.append(None)
             if i is None or math.isnan(bz[i]):
                 dist.append(math.nan)
                 in_range.append(True)
-                loads.append(math.nan)
+                loads.append([math.nan] * nout)
+                continue
+            if dif.is_dif(p):
+                dist.append(math.nan)
+                in_range.append(True)
+                if self.b0 is None or np.isnan(self.b0[row]).any() or self.state[i] != "OK":
+                    loads.append([math.nan] * 2)
+                    continue
+                a = dif.unmix(self.last_b[i] - self.b0[row], p["diferencial"])
+                flex[row] = a
+                fmax = p["diferencial"].get("flexion_max_mm", 3.0)
+                loads.append([v * fmax if v * fmax > self.th else (math.nan if math.isnan(v) else 0.0) for v in a])
                 continue
             d, ok = distance_mm(bz[i], p["cal"])
             dist.append(d)
             in_range.append(ok)
             if self.base is None or math.isnan(self.base[row]) or self.state[i] != "OK":
-                loads.append(math.nan)
+                loads.append([math.nan])
             else:
                 comp = self.base[row] - d
-                loads.append(comp if comp > self.th else 0.0)
+                loads.append([comp if comp > self.th else 0.0])
 
-        valid = np.nan_to_num(np.array(loads))
+        loads_m = [v for l in loads for v in l]  # mismo orden que self.mpts
+        valid = np.nan_to_num(np.array(loads_m, float))
         total = valid.sum()
-        pct = np.zeros(len(self.points))
+        pct = np.zeros(len(self.mpts))
         cop = None
         if self.base is None:
             self.foot_sub.setText("Pulsar Tara SIN carga para empezar")
@@ -636,24 +774,38 @@ class GridViewer(QtWidgets.QMainWindow):
         while self.trail and now - self.trail[0][0] > TRAIL_S:
             self.trail.popleft()
         if self.foot_stack.currentIndex() == 1:
-            self.insole.set_state(self.shear_vectors(), np.nan_to_num(np.array(loads)), pct)
+            self.insole.set_state(self.shear_vectors(), valid, pct)
         else:
             self.draw_foot(pct, cop)
 
         # --- tarjetas
+        k0 = 0                                    # índice del primer punto del mapa de cada sensor
         for row, (c, p) in enumerate(zip(self.cards, self.points)):
-            i = p["idx"]
+            i, k, k0 = p["idx"], k0, k0 + len(loads[row])
+            is_dif = dif.is_dif(p)
             if i is None:
                 set_chip(c["chip"], "no conectado", BAD)
-                c["bar"].set_values(math.nan, math.nan, False)
+                if is_dif:
+                    c["bar"].set_values((math.nan, math.nan), "—")
+                else:
+                    c["bar"].set_values(math.nan, math.nan, False)
                 continue
-            base = self.base[row] if self.base is not None else math.nan
-            c["bar"].set_values(dist[row], base, not in_range[row])
             state = self.state[i]
             color = OK if state == "OK" else (WARN if state == "SAT" else BAD)
-            if state == "OK" and not in_range[row]:
-                state, color = "fuera de calibración", WARN
-            set_chip(c["chip"], (f"{pct[row]:.0f}% · " if cop is not None else "") + state, color)
+            if is_dif:
+                calib = dif.calibrated(p["diferencial"])
+                c["bar"].set_values(flex[row] or (math.nan, math.nan),
+                                    "sin calibrar" if not calib else "pulsar Tara" if self.b0 is None else "flexión")
+                if state == "OK" and not calib:
+                    state, color = "sin calibrar", WARN
+                share = f"M {pct[k]:.0f}% L {pct[k + 1]:.0f}% · " if cop is not None else ""
+            else:
+                base = self.base[row] if self.base is not None else math.nan
+                c["bar"].set_values(dist[row], base, not in_range[row])
+                if state == "OK" and not in_range[row]:
+                    state, color = "fuera de calibración", WARN
+                share = f"{pct[k]:.0f}% · " if cop is not None else ""
+            set_chip(c["chip"], share + state, color)
             d = self.data[i]
             if d[0]:
                 c["vals"].setText("   ".join(f"<span style='color:{col}'>{n} <b>{d[k + 1][-1]:+.2f}</b></span>"
@@ -663,19 +815,21 @@ class GridViewer(QtWidgets.QMainWindow):
         """Desplazamiento de la capa superior en cada sensor [mm de dibujo], en ejes del dibujo.
         ΔB = B - B(tara) en ejes del sensor, × signo de Bz (polaridad del imán: el desplazamiento
         del imán tiene el signo de Bx·Bz en un dipolo), rotado a ejes del pie con eje_x / eje_y."""
-        out = np.zeros((len(self.points), 2))
+        out = np.zeros((len(self.mpts), 2))     # uno por punto del mapa; los diferenciales quedan en 0
         if self.b0 is None:
             return out
         k = self.sl_shear.value()
-        for row, p in enumerate(self.points):
+        for m, q in enumerate(self.mpts):
+            row = q["row"]
+            p = self.points[row]
             i = p["idx"]
-            if i is None or self.state[i] != "OK" or np.isnan(self.b0[row]).any():
+            if dif.is_dif(p) or i is None or self.state[i] != "OK" or np.isnan(self.b0[row]).any():
                 continue
             d = (self.last_b[i][:2] - self.b0[row][:2]) * math.copysign(1, self.b0[row][2])
             v = d[0] * p["ex"] + d[1] * p["ey"]
             if self.side == "izq":
                 v[0] = -v[0]                     # el dibujo del pie izquierdo está espejado en x
-            out[row] = k * v
+            out[m] = k * v
         return out
 
     def draw_foot(self, pct, cop):

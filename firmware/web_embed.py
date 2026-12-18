@@ -18,7 +18,7 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 
 
 def files():
-    for name in ["index.html", "app.js", "protocol.js", "simulator.js", "pie.js", "rate.js", "insole3d.js"]:
+    for name in ["index.html", "app.js", "protocol.js", "simulator.js", "pie.js", "rate.js", "insole3d.js", "diferencial.js"]:
         yield "/" + name, ROOT / "web" / name
     # pie.js busca primero pie_config.json junto a la página
     own = ROOT / "web" / "pie_config.json"

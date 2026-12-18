@@ -8,6 +8,7 @@ viewer.py — Visor en tiempo real para firmware/StrideSensor y firmware/StrideS
     y desplazar libremente en X e Y (rueda / arrastrar; clic derecho para más opciones).
   - Cambia GAIN / RES / OSR / DIG_FILT.
   - Estado por sensor: OK / SAT (saturado) / ERR con el status byte decodificado.
+  - "Grabar CSV": guarda cada muestra en capturas/ (formato en el README principal).
   - Registro de mensajes del ESP32 (y de errores de lectura con los datos crudos)
     con botón para copiarlo al portapapeles.
 
@@ -31,6 +32,8 @@ import pyqtgraph as pg
 import serial
 import serial.tools.list_ports
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+from registro import RecordButton, Recording
 
 # ------------------------------ Datasheet ------------------------------------
 # Tabla 17 (HALLCONF=0xC, 25 °C): µT/LSB con RES=0; con RES=n se multiplica por 2^n
@@ -96,40 +99,140 @@ def tconv_ms(osr, filt):
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 
 
+SILENCE_S = 2.5        # el firmware siempre habla al menos cada 2 s: más silencio que esto tras abrir = fallo
+VALID_START = (b"D,", b"S,", b"C,", b"W,", b"#")
+
+
+def open_port(port):
+    """Abre a 921600 y fuerza el baud: el driver solo lo manda al adaptador si cambia, y un CP2102
+    recién enchufado puede haberse quedado con otro."""
+    ser = serial.Serial(port, 921600, timeout=0.1)
+    ser.baudrate = 115200
+    ser.baudrate = 921600
+    ser.reset_input_buffer()
+    return ser
+
+
 class Reader(threading.Thread):
-    """Lee el serial y guarda TODO lo recibido/enviado en logs/sesion_<fecha>.log."""
+    """Lee el serial y guarda TODO lo recibido/enviado en logs/sesion_<fecha>.log.
+
+    Al abrir fuerza el baud (115200 y vuelta a 921600): si el puerto se abre justo al enchufar el USB,
+    el CP2102 puede quedarse con otro baud y entregar basura (o nada) aunque la ESP transmita bien.
+    Si aun así tras abrir no llega NINGUNA línea válida (D, S, C, #, W) en SILENCE_S, se recupera solo:
+      1) reabre el puerto (vuelve a configurar el CP2102);
+      2) si sigue mudo, reinicia la ESP por RTS -> EN (como pulsar EN/RST): arregla la ESP que no
+         arranca al darle corriente;
+      3) si aun así no llega nada, avisa (cable, alimentación, firmware).
+    Si el puerto desaparece (cable, o la C3 al reiniciarse) intenta reabrirlo durante 5 s."""
 
     def __init__(self, port):
         super().__init__(daemon=True)
-        self.ser = serial.Serial(port, 921600, timeout=0.1)
+        self.port = port
+        self.ser = open_port(port)
         self.lines = queue.Queue()
         LOG_DIR.mkdir(exist_ok=True)
         self.log_path = LOG_DIR / f"sesion_{time.strftime('%Y%m%d_%H%M%S')}.log"
         self.log_file = open(self.log_path, "w", encoding="utf-8", buffering=1)
         self.log_lock = threading.Lock()
+        self.ser_lock = threading.Lock()      # send() (hilo de la GUI) frente a reabrir el puerto
+        self.recording = Recording()          # grabación en CSV (botón "Grabar CSV", registro.py)
+        self.write_log("#", f"puerto {port}")
 
     def write_log(self, prefix, text):
         with self.log_lock:
             self.log_file.write(f"{time.time():.3f} {prefix} {text}\n")
 
+    def note(self, text):
+        """Mensaje propio del visor: va al log y a la ventana de mensajes (como una línea # del firmware)."""
+        self.write_log("#", text)
+        self.lines.put("#" + text)
+
+    def reopen(self):
+        """Abre el puerto de nuevo (antes de cerrar el viejo, para no soltar DTR/RTS)."""
+        new = open_port(self.port)
+        with self.ser_lock:
+            old, self.ser = self.ser, new
+        try:
+            old.close()
+        except (OSError, serial.SerialException):
+            pass
+
+    def reset_esp(self):
+        """Reinicio por hardware como esptool: RTS -> EN bajo con DTR (GPIO0) suelto, luego soltar EN."""
+        with self.ser_lock:
+            self.ser.dtr = False
+            self.ser.rts = True
+            time.sleep(0.12)
+            self.ser.rts = False
+
+    def recover(self, step):
+        try:
+            if step == 0:
+                self.note(f"ninguna línea válida {SILENCE_S} s tras abrir {self.port} (nada o basura): reabriendo el puerto")
+                self.reopen()
+            elif step == 1:
+                self.note("sigue sin líneas válidas: reiniciando la ESP por RTS -> EN (como pulsar EN)")
+                self.reset_esp()
+            elif step == 2:
+                self.note("ERR la ESP no responde ni tras reiniciarla: revisar cable USB, alimentación "
+                          "y que tenga el firmware StrideSensor (o pulsar EN y luego 'cfg')")
+        except (OSError, serial.SerialException) as e:
+            self.note(f"recuperación: {e}")
+
+    def reconnect(self, err):
+        """El puerto falló (cable o reinicio de la C3): reintenta abrirlo durante 5 s."""
+        self.note(f"Error serial: {err}; reintentando abrir {self.port}…")
+        t = time.time()
+        while time.time() - t < 5:
+            time.sleep(0.25)
+            try:
+                self.reopen()
+                self.note(f"{self.port} reabierto")
+                return True
+            except (OSError, serial.SerialException):
+                pass
+        self.note(f"ERR no se pudo reabrir {self.port}: cerrar el visor y volver a abrirlo")
+        return False
+
     def run(self):
         buf = b""
+        got_data, t_wait, step = False, time.time(), 0   # recuperación mientras no llegue nada
         while True:
             try:
-                buf += self.ser.read(self.ser.in_waiting or 1)
-            except serial.SerialException as e:
-                self.lines.put(f"#Error serial: {e}")
-                return
+                ser = self.ser
+                chunk = ser.read(ser.in_waiting or 1)
+            except (OSError, serial.SerialException) as e:
+                if not self.reconnect(e):
+                    return
+                t_wait = time.time()
+                continue
+            if not got_data and any(l.strip().startswith(VALID_START) for l in (buf + chunk).split(b"\n")[:-1]):
+                if step:
+                    how = {1: "al reabrir el puerto", 2: "tras reiniciar la ESP"}.get(step, "tarde")
+                    self.note(f"llegan datos: recuperado {how}")
+                got_data = True
+            if not got_data and step < 3 and time.time() - t_wait > SILENCE_S + 1.5 * step:
+                self.recover(step)
+                step += 1
+                t_wait = time.time()
+                if step == 2:                          # tras reiniciar: pedir sensores y config
+                    threading.Timer(1.5, lambda: self.send("cfg")).start()
+            buf += chunk
             *done, buf = buf.split(b"\n")
             for raw in done:
                 line = raw.decode(errors="replace").strip()
                 if line:
                     self.write_log("<", line)
+                    self.recording.feed(line)
                     self.lines.put(line)
 
     def send(self, text):
         self.write_log(">", text.strip())
-        self.ser.write((text.strip() + "\n").encode())
+        try:
+            with self.ser_lock:
+                self.ser.write((text.strip() + "\n").encode())
+        except (OSError, serial.SerialException) as e:
+            self.write_log("#", f"no se pudo enviar '{text.strip()}': {e}")
 
 
 # ------------------------------ GUI ------------------------------------------
@@ -203,6 +306,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.lbl_rate.setToolTip("Frecuencia de muestreo medida con el reloj de la ESP (t_us de cada línea D), "
                                  "no con la llegada al PC. Hueco = intervalo > 1.5 × la mediana.")
         pl.addWidget(self.lbl_rate)
+        pl.addWidget(RecordButton(self.reader, self.note, {k: v[0] for k, v in sensor_map().items()}))
 
         box = QtWidgets.QGroupBox("Configuración")
         form = QtWidgets.QFormLayout(box)
@@ -475,12 +579,19 @@ class RateMeter:
         return f"Fs real {fs:.1f} Hz · Δt {med:.2f} ± {sd:.2f} ms (máx {mx:.1f}) · huecos {gaps:.1f} %"
 
 
-def find_port():
-    ports = list(serial.tools.list_ports.comports())
-    for p in ports:
-        if any(k in (p.description or "") for k in ("CP210", "CH340", "CH910", "USB", "UART")):
-            return p.device
-    return ports[0].device if ports else None
+def find_port(wait_s=5.0):
+    """Primer adaptador USB-serie (los que tienen VID: CP210x, CH340, USB nativo de la C3…).
+    Nunca elige un puerto serie de la placa base (/dev/ttyS*, COM1), que existe siempre y no
+    recibe nada. Si todavía no hay ninguno (se acaba de enchufar), espera hasta wait_s."""
+    t = time.time()
+    while True:
+        usb = [p for p in serial.tools.list_ports.comports() if p.vid is not None]
+        pref = [p for p in usb if any(k in (p.description or "") for k in ("CP210", "CH340", "CH910", "UART"))]
+        if pref or usb:
+            return (pref or usb)[0].device
+        if time.time() - t > wait_s:
+            return None
+        time.sleep(0.25)
 
 
 def main():

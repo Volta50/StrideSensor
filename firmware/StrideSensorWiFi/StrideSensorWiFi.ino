@@ -175,6 +175,24 @@ void configureAll() {
 }
 
 // ------------------------------- Detección -----------------------------------
+// Si nada responde en un bus: estado de SDA y SCL leídos con el pull-down y con el pull-up internos
+// (~45 kΩ). Un pull-up externo (el del breakout o uno de 2.2-10k) gana al pull-down interno.
+const char *lineState(uint8_t pin) {
+  pinMode(pin, INPUT_PULLDOWN); delayMicroseconds(200); int d = digitalRead(pin);
+  pinMode(pin, INPUT_PULLUP);   delayMicroseconds(200); int u = digitalRead(pin);
+  if (d && u)   return "ALTA con pull-up externo (cable conectado)";
+  if (!d && !u) return "en BAJO (corto a GND, o sensores sin VDD que la tiran a GND)";
+  if (u)        return "FLOTANDO (no llega ningun cable a este pin, o no hay pull-up)";
+  return "inestable";
+}
+void lineReport(uint8_t busId) {
+  Bus &b = buses[busId];
+  b.wire->end();
+  const char *sda = lineState(b.sda), *scl = lineState(b.scl);
+  Out.printf("#bus%u: SDA GPIO%u %s; SCL GPIO%u %s\n", busId, b.sda, sda, b.scl, scl);
+  beginBus(b);
+}
+
 // Informa todo lo que responde en el bus (0x08-0x77) para poder diagnosticar el cableado,
 // y registra como sensor lo que esté en 0x0C-0x1B y acepte el comando EX.
 void scanBus(TwoWire &bus, uint8_t busId) {
@@ -199,7 +217,10 @@ void scanBus(TwoWire &bus, uint8_t busId) {
     bus.beginTransmission(a); bus.write(rt); bus.endTransmission();
     nSens++;
   }
-  if (acks == 0) Out.printf("#bus%u: ningun dispositivo responde\n", busId);
+  if (acks == 0) {
+    Out.printf("#bus%u: ningun dispositivo responde\n", busId);
+    lineReport(busId);
+  }
 }
 
 void printInfo() {
